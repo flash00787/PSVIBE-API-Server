@@ -62,6 +62,7 @@ from routes.staff_app_routes import router as staff_app_router
 from routes.account_routes import router as account_router
 from routes.reconciliation_routes import router as reconciliation_router
 from routes.menu_routes import router as menu_router
+from routes.console_availability_routes import router as console_availability_router
 from dashboard_routes import router as dashboard_router
 from kora_cmds import router as kora_cmds_router
 from digest_routes import router as digest_router
@@ -203,6 +204,34 @@ async def lifespan(app: FastAPI):
                     logging.warning("sync_console_status failed for %s: %s", _cid, _sync_err)
     except Exception as e:
         logging.error("resume_active_timers failed on startup: %s", e, exc_info=True)
+
+    # 2026-12-01 (Kora): event-loop watchdog. A sync/blocking call inside an async
+    # route can freeze the loop while uvicorn keeps the socket open — systemd then
+    # still reports the unit as active (incident 12:47 MMT). If the loop cannot run
+    # a heartbeat callback for 45 s, exit so systemd restarts the service.
+    try:
+        import asyncio as _aio, threading as _th, time as _t, os as _os
+        _loop = _aio.get_running_loop()
+        _hb = {"t": _t.time()}
+
+        def _beat():
+            _hb["t"] = _t.time()
+
+        def _loop_watchdog():
+            while True:
+                _t.sleep(5)
+                try:
+                    _loop.call_soon_threadsafe(_beat)
+                except Exception:
+                    pass
+                if _t.time() - _hb["t"] > 45:
+                    logging.critical("event loop blocked >45s - exiting for systemd restart")
+                    _os._exit(1)
+
+        _th.Thread(target=_loop_watchdog, name="loop-watchdog", daemon=True).start()
+        logging.info("event-loop watchdog started (45s threshold)")
+    except Exception as _lw_err:
+        logging.warning("event-loop watchdog not started: %s", _lw_err)
     yield
     # Shutdown: nothing to clean up
 
@@ -344,6 +373,7 @@ app.include_router(staff_app_router)
 app.include_router(account_router)
 app.include_router(reconciliation_router)
 app.include_router(menu_router)
+app.include_router(console_availability_router)
 
 
 @app.get("/firebase-service-account.json", include_in_schema=False)
