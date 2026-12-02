@@ -95,7 +95,7 @@ async def api_fetch_console_status(auth=Depends(verify_api_key)) -> JSONResponse
     """Fetch live console statuses from MySQL console_status table."""
     try:
         rows = _mysql_query(
-            "SELECT cs.console_id, cs.status, cs.console_type, cs.current_game, cs.current_member, DATE_FORMAT(cs.start_time, '%%H:%%i') as start_time, DATE_FORMAT(cs.start_time, '%%Y-%%m-%%d %%H:%%i:%%s') as start_time_dt, cb.id as booking_id, cb.session_id, cb.staff_name, cb.customer_name, cobk.member_id as booking_member_id, COALESCE(cb.actual_duration_mins, cobk.planned_duration_mins) as duration_mins FROM console_status cs LEFT JOIN (    SELECT cbsn1.booking_id as id, cbsn1.id AS session_id, cbsn1.console_id, cbsn1.staff_name, cbsn1.customer_name, cbsn1.actual_duration_mins, cbsn1.extra_ctrls     FROM console_sessions cbsn1     INNER JOIN (        SELECT console_id, MAX(id) as max_id         FROM console_sessions WHERE status = 'active' GROUP BY console_id    ) cbsn2 ON cbsn1.id = cbsn2.max_id) cb ON REPLACE(cb.console_id, ' ', '') LIKE CONCAT(REPLACE(cs.console_id, ' ', ''), '%%') LEFT JOIN console_bookings cobk ON cobk.id=cb.id ORDER BY cs.console_id")
+            "SELECT cs.console_id, cs.status, cs.console_type, cs.current_game, cs.current_member, DATE_FORMAT(cs.start_time, '%%H:%%i') as start_time, DATE_FORMAT(cs.start_time, '%%Y-%%m-%%d %%H:%%i:%%s') as start_time_dt, cb.id as booking_id, cb.session_id, cb.staff_name, cb.customer_name, cobk.member_id as booking_member_id, COALESCE(cb.actual_duration_mins, cobk.planned_duration_mins) as duration_mins, cobk.planned_duration_mins as planned_duration_mins FROM console_status cs LEFT JOIN (    SELECT cbsn1.booking_id as id, cbsn1.id AS session_id, cbsn1.console_id, cbsn1.staff_name, cbsn1.customer_name, cbsn1.actual_duration_mins, cbsn1.extra_ctrls     FROM console_sessions cbsn1     INNER JOIN (        SELECT console_id, MAX(id) as max_id         FROM console_sessions WHERE status = 'active' GROUP BY console_id    ) cbsn2 ON cbsn1.id = cbsn2.max_id) cb ON REPLACE(cb.console_id, ' ', '') LIKE CONCAT(REPLACE(cs.console_id, ' ', ''), '%%') LEFT JOIN console_bookings cobk ON cobk.id=cb.id ORDER BY cs.console_id")
         # Add id alias for backward compat — bot code uses c["id"] everywhere
         for r in rows:
             if "id" not in r:
@@ -103,16 +103,23 @@ async def api_fetch_console_status(auth=Depends(verify_api_key)) -> JSONResponse
         # Plan end time + elapsed minutes for Active consoles (computed from start_time_dt + duration_mins)
         _now_mmt = now_mmt()
         for r in rows:
-            if r.get("status") != "Active":
+            # 2026-12-02 (Osmo): show Played time for any occupied console, not just
+            # Active ones. A paused/maintenance console keeps its session running,
+            # and hiding the elapsed time made the card look like nothing was billed.
+            if r.get("status") == "Free" or not r.get("start_time_dt"):
                 continue
             try:
                 _st = r.get("start_time_dt")
                 if _st:
                     _st_dt = datetime.strptime(str(_st), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone(timedelta(hours=6, minutes=30)))
                     _dur = int(r.get("duration_mins") or 0)
-                    _end = _st_dt + timedelta(minutes=_dur)
-                    r["plan_end"] = _end.strftime("%H:%M")
-                    r["plan_end_dt"] = _end.strftime("%Y-%m-%d %H:%M:%S")
+                    # 2026-11-30 (Osmo): a no-timer session has NO planned end.
+                    # Emitting start+0 made plan_end == start, so the app showed
+                    # "1:22 PM-1:22 PM" instead of an open end (∞).
+                    if _dur > 0:
+                        _end = _st_dt + timedelta(minutes=_dur)
+                        r["plan_end"] = _end.strftime("%H:%M")
+                        r["plan_end_dt"] = _end.strftime("%Y-%m-%d %H:%M:%S")
                     _el = int((_now_mmt - _st_dt).total_seconds() // 60)
                     r["elapsed_mins"] = max(0, _el)
 
@@ -535,6 +542,16 @@ async def api_sessions_start(req: dict, auth=Depends(verify_api_key)):
     """
     try:
         console_id = (req.get("console_id") or "").strip()
+        # 🚫 2026-11-09 (owner): a console switched OFF / outside its scheduled
+        # window must not accept a NEW session. Booking a console is unaffected —
+        # only starting play is blocked. Fails open if the lookup errors.
+        try:
+            from routes.console_availability_routes import is_available as _avail_ok
+            _allowed, _why = _avail_ok(console_id)
+            if not _allowed:
+                return JSONResponse(content={"success": False, "error": _why}, status_code=409)
+        except Exception as _av_e:
+            logger.warning("sessions/start availability check skipped: %s", _av_e)
         member_id = req.get("member_id") or req.get("memberId") or "Guest"
         member_name = req.get("member_name") or req.get("memberName") or member_id
         req_staff_name = req.get("staff_name", "") or req.get("staff", "")
@@ -1160,6 +1177,7 @@ async def api_sessions_move(req: dict, request: Request, auth=Depends(verify_api
         to_console_id = (req.get("to_console_id") or "").strip()
         
         if not booking_id or not to_console_id:
+            logger.warning("sessions/move refused: missing params booking_id=%r to=%r", booking_id, to_console_id)
             return error_response(message="booking_id and to_console_id are required")
         
         _actor = staff_audit.identity_from_request(request, req)
@@ -1176,12 +1194,14 @@ async def api_sessions_move(req: dict, request: Request, auth=Depends(verify_api
             _bk = _cur.fetchone()
             if not _bk:
                 _conn.rollback()
+                logger.warning("sessions/move refused: BK#%s not movable (need Active/confirmed/checked_in) -> %s", booking_id, to_console_id)
                 return error_response(message=f"Booking {booking_id} not found or cannot be moved (must be Active, confirmed, or checked_in)")
             
             _is_active = _bk["status"] == "Active"
             _from_cid = _bk["console_id"]
             if _from_cid == to_console_id:
                 _conn.rollback()
+                logger.warning("sessions/move refused: BK#%s already on %s", booking_id, to_console_id)
                 return error_response(message=f"Booking is already on {to_console_id}")
             
             if _is_active:
@@ -1193,9 +1213,11 @@ async def api_sessions_move(req: dict, request: Request, auth=Depends(verify_api
                 _tgt = _cur.fetchone()
                 if not _tgt:
                     _conn.rollback()
+                    logger.warning("sessions/move refused: BK#%s target %s does not exist", booking_id, to_console_id)
                     return error_response(message=f"Console {to_console_id} does not exist")
                 if _tgt["status"] != "Free":
                     _conn.rollback()
+                    logger.warning("sessions/move refused: BK#%s target %s is %s (needs Free)", booking_id, to_console_id, _tgt["status"])
                     return error_response(message=f"Console {to_console_id} is not Free (currently: {_tgt['status']})")
                 
                 # ── Execute swap ──
@@ -1248,6 +1270,7 @@ async def api_sessions_move(req: dict, request: Request, auth=Depends(verify_api
                     _conflict = _cur.fetchone()
                     if _conflict:
                         _conn.rollback()
+                        logger.warning("sessions/move refused: BK#%s -> %s overlaps BK#%s", booking_id, to_console_id, _conflict["id"])
                         return error_response(
                             message=f"Console {to_console_id} already has a booking (BK#{_conflict['id']}) overlapping this slot")
                 _cur.execute(
@@ -1338,8 +1361,10 @@ async def api_sessions_swap(req: dict, request: Request, auth=Depends(verify_api
             _cur.execute("UPDATE console_bookings SET console_id=%s WHERE id=%s", (_cid2, _bid1))
             _cur.execute("UPDATE console_bookings SET console_id=%s WHERE id=%s", (_cid1, _bid2))
             # Also swap in console_sessions
-            _cur.execute("UPDATE console_sessions SET console_id=%s WHERE booking_id=%s AND status='active'", (_cid2, _bid1))
-            _cur.execute("UPDATE console_sessions SET console_id=%s WHERE booking_id=%s AND status='active'", (_cid1, _bid2))
+            # 2026-11-21 (Osmo): a checked-in session kept the OLD console after a swap,
+            # so the checkout on the new console found no booking -> deposit missing.
+            _cur.execute("UPDATE console_sessions SET console_id=%s WHERE booking_id=%s AND status IN ('active','checked_in')", (_cid2, _bid1))
+            _cur.execute("UPDATE console_sessions SET console_id=%s WHERE booking_id=%s AND status IN ('active','checked_in')", (_cid1, _bid2))
             
             # 2. Swap console_status
             #   Use a temp sentinel console_id to avoid unique constraint collision
