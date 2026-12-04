@@ -392,7 +392,7 @@ async def dashboard_dispose_asset(asset_id: int, req: dict = {}, user: dict = De
 @router.get("/dashboard/finance/balances")
 async def get_finance_balances(year: int = Query(None), month: int = Query(None), user: dict = Depends(get_current_user)):
     """Returns live balance for each payment account."""
-    accounts = [{"key": "cash", "label": "Cash", "icon": "💰", "type": "operating"},{"key": "wave", "label": "WavePay", "icon": "📱", "type": "digital"},{"key": "aya_pay", "label": "AYA Pay", "icon": "💳", "type": "bank"},{"key": "kpay", "label": "KPay", "icon": "💳", "type": "digital"},{"key": "mmqr_cb", "label": "MMQR - CB", "icon": "🏦", "type": "bank"},{"key": "kbz_bank", "label": "KBZ Bank", "icon": "🏦", "type": "capital"},{"key": "acm_acc", "label": "Main (ACM)", "icon": "🏦", "type": "transfer"}]
+    accounts = [{"key": "cash", "label": "Cash", "icon": "💰", "type": "operating"},{"key": "wave", "label": "WavePay", "icon": "📱", "type": "digital"},{"key": "aya_pay", "label": "AYA Pay", "icon": "💳", "type": "bank"},{"key": "kpay", "label": "KPay", "icon": "💳", "type": "digital"},{"key": "mmqr_wave", "label": "MMQR-Wave", "icon": "🏦", "type": "digital"},{"key": "kbz_bank", "label": "KBZ Bank", "icon": "🏦", "type": "capital"},{"key": "acm_acc", "label": "Main (ACM)", "icon": "🏦", "type": "transfer"}]
     for acc in accounts:
         acc["active"] = acc["label"] not in _INACTIVE_ACCOUNT_LABELS
     # Month filter: default to cumulative (from business start) when no month/year specified
@@ -469,6 +469,8 @@ async def get_finance_balances(year: int = Query(None), month: int = Query(None)
                     method = "wave"
                 if method == "mmqr_-_cb":
                     method = "mmqr_cb"
+                if method in ("mmqr_-_wave", "mmqr_wave", "mmqr-wave"):
+                    method = "mmqr_wave"
                 if method in income_by_account:
                     income_by_account[method] += val
         # Topup income (new-member card sales + top-ups).
@@ -505,7 +507,9 @@ async def get_finance_balances(year: int = Query(None), month: int = Query(None)
                     _method = _part.lower().replace(" ", "_")
                     _val = _bare_share
                 if _method == "wavepay": _method = "wave"
-                if _method in ("mmqr_-_cb", "mmqr_cb", "mmqr"): _method = "mmqr_cb"
+                if _method in ("mmqr_-_cb", "mmqr_cb"): _method = "mmqr_cb"
+                if _method == "mmqr": _method = "mmqr_wave"  # bare MMQR -> Wave (CB retired)  # "mmqr" -> wave
+                if _method in ("mmqr_-_wave", "mmqr_wave", "mmqr-wave"): _method = "mmqr_wave"
                 if _method == "aya": _method = "aya_pay"
                 if _method in income_by_account and _val > 0:
                     income_by_account[_method] += _val
@@ -515,16 +519,20 @@ async def get_finance_balances(year: int = Query(None), month: int = Query(None)
         for row in opex_rows:
             pm = (row.get("payment_method") or "").strip().lower().replace(" ", "_")
             # Normalize "acm's_acc" to account key "acm_acc"
-            if pm == "acm's_acc":
+            # 2026-11-24 audit: 'ACM' and "ACM's Acc" variants were being dropped,
+            # so those opex rows never reduced the Main (ACM) balance.
+            if pm in ("acm's_acc", "acm", "acm_account", "acm's acc", "main_(acm)", "main (acm)"):
                 pm = "acm_acc"
             if pm == "mmqr_-_cb":
                 pm = "mmqr_cb"
+            if pm in ("mmqr_-_wave", "mmqr_wave", "mmqr-wave"):
+                pm = "mmqr_wave"
             if pm in opex_by_acct:
                 opex_by_acct[pm] += float(row["total"] or 0)
         # Stock-in purchase payments (deducted from accounts)
         # Note: use CONCAT to avoid LIKE '%/%' conflicting with PyMySQL %-formatting
         si_all_rows = _mq("SELECT payment_method, COALESCE(SUM(quantity * unit_cost), 0) as total FROM stock_in WHERE payment_method IS NOT NULL AND payment_method != '' AND created_at >= %s AND created_at < %s GROUP BY payment_method", (_start, _end))
-        si_payments = {"Cash": 0.0, "KPay": 0.0, "Wave": 0.0, "AYA Pay": 0.0, "MMQR - CB": 0.0, "KBZ Bank": 0.0, "Main (ACM)": 0.0}
+        si_payments = {"Cash": 0.0, "KPay": 0.0, "Wave": 0.0, "WavePay": 0.0, "AYA Pay": 0.0, "MMQR - CB": 0.0, "MMQR-Wave": 0.0, "KBZ Bank": 0.0, "Main (ACM)": 0.0}
         for row in si_all_rows:
             pm = (row.get("payment_method") or "").strip()
             amt = float(row["total"] or 0)
@@ -571,7 +579,7 @@ async def get_finance_balances(year: int = Query(None), month: int = Query(None)
                 cash_map[_k] -= float(_r["total"] or 0)
         # NOTE: Advance settled injects are NOT subtracted — matching eject entries were
         # backfilled on 2026-07-09 (104.8M across 7 advances), so KBZ balance is accurate.
-        key_to_name = {"cash": "Cash", "wave": "Wave", "kpay": "KPay", "aya_pay": "AYA Pay", "mmqr_cb": "MMQR - CB", "kbz_bank": "KBZ Bank", "acm_acc": "Main (ACM)"}
+        key_to_name = {"cash": "Cash", "wave": "Wave", "kpay": "KPay", "aya_pay": "AYA Pay", "mmqr_cb": "MMQR - CB", "mmqr_wave": "MMQR-Wave", "kbz_bank": "KBZ Bank", "acm_acc": "Main (ACM)"}
         # Capital expenditure queries (all from KBZ Bank)
         _asset_purchases = _mqo("SELECT COALESCE(SUM(per_price * qty), 0) as total FROM finance_assets WHERE status = 'active'")
         _advances_total = _mqo("SELECT COALESCE(SUM(amount), 0) as total FROM finance_advances WHERE status='pending' OR status IS NULL")
@@ -602,6 +610,7 @@ async def get_finance_balances(year: int = Query(None), month: int = Query(None)
                     _val = _net / len(_parts) if _parts else 0
                 if _method == "wavepay": _method = "wave"
                 if _method == "mmqr_-_cb": _method = "mmqr_cb"
+                if _method in ("mmqr_-_wave", "mmqr_wave", "mmqr-wave"): _method = "mmqr_wave"
                 if _method in _today_income_by_key:
                     _today_income_by_key[_method] += _val
         _today_cash_rows = _mq("""
@@ -691,7 +700,7 @@ async def get_finance_balances(year: int = Query(None), month: int = Query(None)
               AND created_at >= %s AND created_at < %s
             GROUP BY deposit_method
         """, (_start, _end))
-        _dep_method_to_key = {"kpay": "kpay", "wavepay": "wave", "aya_pay": "aya_pay", "mmqr_cb": "mmqr_cb", "cash": "cash"}
+        _dep_method_to_key = {"kpay": "kpay", "wavepay": "wave", "aya_pay": "aya_pay", "mmqr_cb": "mmqr_cb", "mmqr_wave": "mmqr_wave", "cash": "cash"}
         for _ad in (_active_deps or []):
             _method = (_ad.get('deposit_method', '') or 'kpay').lower()
             _amt = float(_ad.get('total', 0) or 0)
@@ -703,6 +712,64 @@ async def get_finance_balances(year: int = Query(None), month: int = Query(None)
                         _ra["injections"] = round(_ra["injections"] + _amt, 0)
                         logger.debug(f"Active deposit added: {_method} {_amt:,.0f} Ks → {_key}")
                         break
+
+        # ── MMQR_WAVE_ANCHOR_20261124 (owner Osmo) ──
+        # Boss swept MMQR-Wave to Main (ACM) at 17:52:03 MMT 2026-11-24 (transfer #182,
+        # 454,052) so the wallet restarted from ZERO. Only cash flows AFTER the anchor
+        # count: every cash_movement (inject/eject/transfer) + sale legs actually paid
+        # on MMQR-Wave ("(dep)" legs excluded - that cash arrived earlier and was swept)
+        # - opex paid from MMQR-Wave. This removes the double-counting that made the
+        # page show 90,000 while the account really holds 131,000.
+        try:
+            if _cumulative:
+                _ANC_MMT = "2026-11-24 17:52:03"
+                _ANC_UTC = "2026-11-24 11:22:03"
+                _anc_mv = _mqo(
+                    "SELECT COALESCE(SUM(CASE WHEN movement_type='inject' THEN amount ELSE 0 END),0) "
+                    " - COALESCE(SUM(CASE WHEN movement_type='eject' THEN ABS(amount) ELSE 0 END),0) "
+                    " + COALESCE(SUM(CASE WHEN movement_type='transfer_in' THEN amount ELSE 0 END),0) "
+                    " - COALESCE(SUM(CASE WHEN movement_type='transfer_out' THEN ABS(amount) ELSE 0 END),0) "
+                    " - COALESCE(SUM(CASE WHEN movement_type='dividend' THEN ABS(amount) ELSE 0 END),0) AS net "
+                    "FROM cash_movements WHERE account IN ('MMQR-Wave','MMQR - Wave') AND created_at > %s",
+                    (_ANC_UTC,))
+                _anc_mv_net = float((_anc_mv or {}).get("net") or 0)
+                _anc_rows = _mq("SELECT payment_method, net FROM sales_daily "
+                                "WHERE payment_method LIKE '%%MMQR%%' AND COALESCE(is_topup,0)=0 "
+                                "AND created_at > %s", (_ANC_MMT,))
+                _anc_sales = 0.0
+                for _sr in _anc_rows:
+                    for _part in (_sr.get("payment_method") or "").split("|"):
+                        _part = _part.strip()
+                        if not _part:
+                            continue
+                        if ":" in _part:
+                            _meth, _, _val = _part.partition(":")
+                            _ml = _meth.strip().lower().replace(" ", "_")
+                            _mm = re.search(r"-?[\d.]+", _val)
+                            _amt = float(_mm.group(0)) if _mm else 0.0
+                        else:
+                            _ml = _part.lower().replace(" ", "_")
+                            _amt = float(_sr.get("net") or 0)
+                        if _ml in ("mmqr", "mmqr_-_wave", "mmqr-wave", "mmqr_wave") and "(dep" not in _part.lower():
+                            _anc_sales += _amt
+                _anc_opx = _mqo("SELECT COALESCE(SUM(amount),0) AS t FROM opex "
+                                "WHERE expense_date >= %s AND payment_method LIKE '%%MMQR%%'",
+                                ("2026-11-24",))
+                _anc_opex = float((_anc_opx or {}).get("t") or 0)
+                _anc_bal = round(_anc_mv_net + _anc_sales - _anc_opex, 0)
+                for _ra in result:
+                    if _ra["key"] == "mmqr_wave":
+                        _ra["formula_balance"] = round(float(_ra.get("balance") or 0), 0)
+                        _ra["balance"] = _anc_bal
+                        _ra["anchor_balance"] = True
+                        _ra["anchor_cash_in"] = round(_anc_sales, 0)
+                        _ra["anchor_movements"] = round(_anc_mv_net, 0)
+                        _ra["anchor_opex"] = round(_anc_opex, 0)
+                        logger.info("MMQR-Wave anchor: %.0f = mv %.0f + sales %.0f - opex %.0f",
+                                    _anc_bal, _anc_mv_net, _anc_sales, _anc_opex)
+                        break
+        except Exception as _ane:
+            logger.warning("MMQR_WAVE_ANCHOR_20261124 override failed: %s", _ane)
 
         # ── MMQR merchant fee (net-of-fee display, additive) ──
         _fee_pct = _read_mmqr_fee_pct()
@@ -770,7 +837,10 @@ async def get_monthly_pnl(year: int = 2026, month: int = 6, user: dict = Depends
             else:
                 total_sales += n
         # --- FOOD REVENUE: stock_out (actual items sold × unit_price = selling price) ---
-        frows = _mq("SELECT COALESCE(SUM(total), 0) as t FROM stock_out WHERE DATE_FORMAT(created_at, '%%Y-%%m') = %s", (ym,))
+        # NON_SALE_SO (2026-11-24 Osmo): damaged / stock-check / waste stock_out rows are
+        # NOT sales — they used to be counted as food revenue at their selling price.
+        _NON_SALE_SO = " AND (notes IS NULL OR (notes NOT LIKE 'Damaged%%' AND notes NOT LIKE 'Stock check adjustment%%' AND notes NOT LIKE 'Waste%%' AND notes NOT LIKE 'Expired%%' AND notes NOT LIKE 'Free%%'))"
+        frows = _mq("SELECT COALESCE(SUM(total), 0) as t FROM stock_out WHERE DATE_FORMAT(created_at, '%%Y-%%m') = %s" + _NON_SALE_SO, (ym,))
         food_rev = float(frows[0]["t"] or 0) if frows else 0
         # --- FOOD COGS from stock FIFO (cumulative-monthly: cum_cur − cum_prev) ---
         import stock_fifo, pymysql
@@ -812,7 +882,8 @@ async def get_monthly_pnl(year: int = 2026, month: int = 6, user: dict = Depends
             _ny, _nm = (year + 1, 1) if month == 12 else (year, month + 1)
             _nxt = f"{_ny:04d}-{_nm:02d}-01"
             _srows = _mq("SELECT item_name, COALESCE(SUM(total),0) AS rev FROM stock_out "
-                         "WHERE branch_id=1 AND created_at >= %s AND created_at < %s GROUP BY item_name",
+                         "WHERE branch_id=1 AND created_at >= %s AND created_at < %s" + _NON_SALE_SO +
+                         " GROUP BY item_name",
                          (f"{ym}-01", _nxt))
             _dish_rev = 0.0
             _resale_rev = 0.0
@@ -884,11 +955,80 @@ async def get_monthly_pnl(year: int = 2026, month: int = 6, user: dict = Depends
         disposal_gain = float(_disp_gain[0]["t"] or 0) if _disp_gain else 0.0
         _disp_loss = _mq("SELECT COALESCE(SUM(profit_loss),0) as t FROM asset_disposals WHERE DATE_FORMAT(disposal_date, '%%Y-%%m') = %s AND profit_loss < 0", (ym,))
         disposal_loss = float(_disp_loss[0]["t"] or 0) if _disp_loss else 0.0
+        # ── Stock Missing Loss (stock-check shortages) ──
+        # Owner Osmo 2026-11-24: show it SEPARATELY in the P&L. The value is already
+        # inside Food COGS (stock_fifo consumes the same stock_out rows), so this is a
+        # breakdown line, NOT an extra deduction.
+        stock_missing = {"total": 0.0, "items": [], "note": "included in Food COGS (FIFO)"}
+        try:
+            _miss_end = f"{(year + 1):04d}-01-01" if month == 12 else f"{year:04d}-{(month + 1):02d}-01"
+            _miss_rows = _mq(
+                "SELECT item_name, COALESCE(SUM(quantity),0) AS qty FROM stock_out "
+                "WHERE notes LIKE 'Stock check adjustment%%' AND created_at >= %s AND created_at < %s "
+                "GROUP BY item_name ORDER BY item_name",
+                (f"{ym}-01", _miss_end))
+            _miss_total = 0.0
+            _miss_items = []
+            for _mr in _miss_rows:
+                _nmx = _mr["item_name"]
+                _qty = float(_mr["qty"] or 0)
+                if _qty <= 0:
+                    continue
+                _lr = _mqo(
+                    "SELECT COALESCE(SUM(qty_remaining*unit_cost)/NULLIF(SUM(qty_remaining),0),0) AS avg_cost "
+                    "FROM stock_layers WHERE item_name=%s AND qty_remaining>0", (_nmx,))
+                _cost = float((_lr or {}).get("avg_cost") or 0)
+                if _cost <= 0:
+                    _lc = _mqo("SELECT unit_cost FROM stock_in WHERE item_name=%s AND unit_cost>0 "
+                               "ORDER BY created_at DESC LIMIT 1", (_nmx,))
+                    _cost = float((_lc or {}).get("unit_cost") or 0)
+                _val = round(_qty * _cost, 0)
+                _miss_total += _val
+                _miss_items.append({"item_name": _nmx, "qty": _qty, "unit_cost": round(_cost, 2), "value": _val})
+            stock_missing = {"total": round(_miss_total, 0), "items": _miss_items,
+                             "note": "included in Food COGS (FIFO)"}
+        except Exception as _sme:
+            logger.warning("P&L stock_missing failed: %s", _sme)
+
+        # ── Stock Damaged / Wastage (separate line, 2026-11-24 Osmo) ──
+        stock_damaged = {"total": 0.0, "items": [], "note": "included in Food COGS (FIFO)"}
+        try:
+            _dmg_end = f"{(year + 1):04d}-01-01" if month == 12 else f"{year:04d}-{(month + 1):02d}-01"
+            _dmg_rows = _mq(
+                "SELECT item_name, COALESCE(SUM(quantity),0) AS qty FROM stock_out "
+                "WHERE (notes LIKE 'Damaged%%' OR notes LIKE 'Waste%%' OR notes LIKE 'Expired%%') "
+                "AND created_at >= %s AND created_at < %s GROUP BY item_name ORDER BY item_name",
+                (f"{ym}-01", _dmg_end))
+            _dmg_total = 0.0
+            _dmg_items = []
+            for _dr in _dmg_rows:
+                _nmx = _dr["item_name"]
+                _qty = float(_dr["qty"] or 0)
+                if _qty <= 0:
+                    continue
+                _dlr = _mqo(
+                    "SELECT COALESCE(SUM(qty_remaining*unit_cost)/NULLIF(SUM(qty_remaining),0),0) AS avg_cost "
+                    "FROM stock_layers WHERE item_name=%s AND qty_remaining>0", (_nmx,))
+                _dcost = float((_dlr or {}).get("avg_cost") or 0)
+                if _dcost <= 0:
+                    _dlc = _mqo("SELECT unit_cost FROM stock_in WHERE item_name=%s AND unit_cost>0 "
+                                "ORDER BY created_at DESC LIMIT 1", (_nmx,))
+                    _dcost = float((_dlc or {}).get("unit_cost") or 0)
+                _dval = round(_qty * _dcost, 0)
+                _dmg_total += _dval
+                _dmg_items.append({"item_name": _nmx, "qty": _qty, "unit_cost": round(_dcost, 2), "value": _dval})
+            stock_damaged = {"total": round(_dmg_total, 0), "items": _dmg_items,
+                             "note": "included in Food COGS (FIFO)"}
+        except Exception as _dme:
+            logger.warning("P&L stock_damaged failed: %s", _dme)
+
         net_profit = total_gross_profit - total_expense_all + disposal_gain_loss_net
         return {"success": True, "data": {
             "period": ym,
             "revenue": {"game_revenue": round(game_rev,0), "food_revenue": round(food_rev,0), "topup_revenue": round(topup_rev,0), "wallet_consumed": round(wallet_consumed,0), "topup_deferred": round(topup_sales,0), "discounts": round(discounts,0), "deposit_forfeited": round(deposit_forfeited,0), "total_revenue": round(total_revenue,0)},
             "cogs": round(cogs,0), "food_cogs": round(cogs,0),
+            "stock_missing": stock_missing,
+            "stock_damaged": stock_damaged,
             "food_split": food_split,
             "gross_profit": round(total_gross_profit,0), "game_profit": round(game_profit,0), "food_profit": round(food_profit,0),
             "expenses": {"by_category": expenses_by_cat, "total": round(total_expense,0), "depreciation": round(depreciation_exp,0), "total_with_depreciation": round(total_expense_all,0)},
@@ -957,13 +1097,13 @@ async def get_balance_sheet(year: int = Query(None), month: int = Query(None), u
             {"key": "wave", "label": "WavePay"},
             {"key": "kpay", "label": "KPay"},
             {"key": "aya_pay", "label": "AYA Pay"},
-            {"key": "mmqr_cb", "label": "MMQR - CB"},
+            {"key": "mmqr_wave", "label": "MMQR-Wave"},
             {"key": "kbz_bank", "label": "KBZ Bank"}
         ]
         for acc in accounts:
             acc["active"] = acc["label"] not in _INACTIVE_ACCOUNT_LABELS
         # Map key -> DB account name for cash_movements queries
-        db_acct = {"cash":"Cash","wave":"Wave","kpay":"KPay","aya_pay":"AYA Pay","mmqr_cb":"MMQR - CB","kbz_bank":"KBZ Bank"}
+        db_acct = {"cash":"Cash","wave":"Wave","kpay":"KPay","aya_pay":"AYA Pay","mmqr_wave":"MMQR-Wave","kbz_bank":"KBZ Bank"}
         bank_items = []
         total_ca = 0.0
 
@@ -994,6 +1134,7 @@ async def get_balance_sheet(year: int = Query(None), month: int = Query(None), u
                     val = net_amount
                 if method == "wavepay": method = "wave"
                 if method == "mmqr_-_cb": method = "mmqr_cb"
+                if method in ("mmqr_-_wave", "mmqr_wave", "mmqr-wave"): method = "mmqr_wave"
                 if method in income_by_account:
                     income_by_account[method] += val
 
@@ -1018,6 +1159,8 @@ async def get_balance_sheet(year: int = Query(None), month: int = Query(None), u
                     _method = "wave"
                 if _method == "mmqr_-_cb":
                     _method = "mmqr_cb"
+                if _method in ("mmqr_-_wave", "mmqr_wave", "mmqr-wave"):
+                    _method = "mmqr_wave"
                 if _method in income_by_account:
                     income_by_account[_method] += _val
 
@@ -1332,6 +1475,8 @@ async def get_cashflow(year: int = 2026, month: int = 6, user: dict = Depends(ge
                         method = "wave"
                     if method == "mmqr_-_cb":
                         method = "mmqr_cb"
+                    if method in ("mmqr_-_wave", "mmqr_wave", "mmqr-wave"):
+                        method = "mmqr_wave"
                     if method in income:
                         income[method] += val
             tr = _mq("SELECT payment_method, amount FROM topup_log WHERE amount>0 AND payment_method IS NOT NULL AND topup_date < %s", (cutoff,))
@@ -1353,6 +1498,8 @@ async def get_cashflow(year: int = 2026, month: int = 6, user: dict = Depends(ge
                         m = "wave"
                     if m == "mmqr_-_cb":
                         m = "mmqr_cb"
+                    if m in ("mmqr_-_wave", "mmqr_wave", "mmqr-wave"):
+                        m = "mmqr_wave"
                     if m in income:
                         income[m] += val
 
@@ -1365,6 +1512,8 @@ async def get_cashflow(year: int = 2026, month: int = 6, user: dict = Depends(ge
                     m = "acm_acc"
                 if m == "mmqr_-_cb":
                     m = "mmqr_cb"
+                if m in ("mmqr_-_wave", "mmqr_wave", "mmqr-wave"):
+                    m = "mmqr_wave"
                 if m in opex:
                     opex[m] += float(_r["t"] or 0)
 
@@ -2473,7 +2622,7 @@ async def dashboard_stock_check_resolve(req: dict, user: dict = Depends(get_staf
                 adj_batch = "SI-ADJ-" + uuid.uuid4().hex[:8].upper()
                 adj_sid = _mysql_execute(
                     """INSERT INTO stock_in (batch_id, item_name, quantity, unit_cost, source, receipt_no, payment_method, paid_by, staff_name)
-                       VALUES (%s, %s, %s, 0, 'Stock Check Adjustment', %s, '', '', %s)""",
+                       VALUES (%s, %s, %s, 0, 'Stock Check Adjustment', %s, 'Main (ACM)', '', %s)""",
                     (adj_batch, item_name, qty, adj_batch, resolved_by)
                 )
                 _dish_consume.ensure_layer_for_stock_in(adj_sid)

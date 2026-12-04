@@ -15,6 +15,15 @@ import mysql.connector
 
 logger = logging.getLogger(__name__)
 
+
+class _PushDisabled(Exception):
+    """Raised instead of sending when the session-reminder push is turned off.
+
+    Owner 2026-11-09: the staff app shows a session-ending badge already, so the
+    foreground ``Session ending soon`` dialog was noise. Controlled by
+    PSVIBE_SESSION_PUSH (default off).
+    """
+
 # In-memory active session timers
 # Format: { booking_id: { "task": asyncio.Task, "console_id": str, "member_id": str, "end_time": datetime } }
 _active_timers: Dict[int, Dict[str, Any]] = {}
@@ -298,7 +307,14 @@ async def _session_timer_task(booking_id: int, console_id: str, member_id: str,
 
             # 📲 Staff App FCM push (ADDITIVE — must never break the timer loop).
             #    Wired 2026-09-19 (Staff App Stage 4): mirrors the Telegram timer alert.
+            #    ⛔ 2026-11-09 (Osmo): OFF by default — the staff app already shows a
+            #    session-ending BADGE, so the foreground popup ("Session ending soon")
+            #    was redundant noise on the dashboard. Set PSVIBE_SESSION_PUSH=1 to
+            #    bring the push back. The Telegram alert below is unaffected.
+            _push_on = str(os.environ.get("PSVIBE_SESSION_PUSH", "0")).strip().lower() not in ("0", "false", "no", "off", "")
             try:
+                if not _push_on:
+                    raise _PushDisabled()
                 import fcm
                 _push_body = (
                     f"Console {console_id}: session ending in {remaining} min"
@@ -311,6 +327,8 @@ async def _session_timer_task(booking_id: int, console_id: str, member_id: str,
                     member_id=bk_name,
                     body=_push_body,
                 )
+            except _PushDisabled:
+                logger.info(f"session_timer: FCM session push disabled for {console_id}")
             except Exception as _push_err:
                 logger.warning(f"session_timer: FCM push failed (non-critical): {_push_err}")
             

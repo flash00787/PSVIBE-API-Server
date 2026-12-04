@@ -227,6 +227,74 @@
   const fKs = (n) => PSV.fmtKs(n);
   // Rounded money (owner Osmo 2026-09-29 "ရှုပ်နေတယ်"): no more .97 / .6 decimals in lists
   const fKsR = (n) => PSV.fmtKs(Math.round(Number(n) || 0));
+  // ── Payment-method display helpers (owner 2026-10-24: "Payment method တွေကာ
+  // အပြင်မှာ မြငရအောင်") ─────────────────────────────
+  // sales_daily.payment_method holds either a plain method ("Cash", "MMQR - CB")
+  // or a split string ("Cash:10000|MMQR - CB:10000"). Deposit legs carry a
+  // "(dep)" marker and are already netted out — the marker is stripped here.
+  const payParts = (row) => {
+    const pm = String((row && row.payment_method) || "").trim();
+    if (!pm) return [];
+    const out = [];
+    for (const chunk of pm.split(/[|/]/)) {
+      const part = chunk.trim();
+      if (!part) continue;
+      const m = /^(.*?):\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s*$/.exec(part);
+      const method = (m ? m[1] : part).replace(/\([^)]*\)/g, "").trim();
+      if (!method) continue;
+      out.push({ method: method, amount: m ? Number(m[2].replace(/,/g, "")) : null });
+    }
+    return out;
+  };
+  const shortPayMethod = (m) => {
+    const s = String(m || "").trim();
+    if (!s) return "";
+    if (/mmqr/i.test(s)) return "MMQR";
+    if (/cash/i.test(s)) return "Cash";
+    if (/kpay/i.test(s)) return "KPay";
+    if (/wave/i.test(s)) return "Wave";
+    if (/aya/i.test(s)) return "AYA";
+    if (/acm/i.test(s)) return "ACM";
+    if (/kbz/i.test(s)) return "KBZ";
+    return s.length > 12 ? s.slice(0, 12) : s;
+  };
+  // "Cash", "MMQR", or "Cash + MMQR" for a split row.
+  const payLabel = (row) => {
+    const names = [];
+    for (const p of payParts(row)) {
+      const n = shortPayMethod(p.method);
+      if (n && names.indexOf(n) === -1) names.push(n);
+    }
+    return names.join(" + ");
+  };
+  // 💰 Payment BREAKDOWN per leg (owner 2026-10-24 22:12: "အဲ့မှာ payment
+  // breakdown ပါ ပြပေးပါ") → [{label:"Cash 10,000"}, {label:"MMQR 5,000"}].
+  // A plain "MMQR - CB" row takes the whole net; on a split the unlabelled
+  // remainder (if any) is pinned to the first leg so the chips always add up.
+  const payLegs = (row) => {
+    const parts = payParts(row);
+    if (!parts.length) return [];
+    const net = Number((row && row.net) || 0) || 0;
+    const known = parts.filter((p) => p.amount != null && p.amount > 0);
+    const knownSum = known.reduce((a, p) => a + p.amount, 0);
+    return parts.map((p, i) => {
+      let amt = (p.amount != null && p.amount > 0) ? p.amount : 0;
+      if (!amt && parts.length === 1) amt = net;
+      else if (!amt && i === 0 && net - knownSum > 0.5) amt = net - knownSum;
+      const name = shortPayMethod(p.method) || "Other";
+      return { method: p.method, amount: Math.round(amt),
+               label: name + (amt > 0 ? " " + fKs(Math.round(amt)) : "") };
+    });
+  };
+  // Deposit / refund / forfeit chip captions (owner 2026-10-24 "Deposit/refund …
+  // today sale ထဲ ပြပေးပါ").
+  const txKindLabel = (k) => (k === "refund" ? "Refund" : k === "forfeit" ? "Forfeit" : "Deposit");
+  const payChipClass = (label) => {
+    const l = String(label || "").toLowerCase();
+    if (l.indexOf("mmqr") !== -1) return "pv-paychip--mmqr";
+    if (l.indexOf("cash") !== -1) return "pv-paychip--cash";
+    return "";
+  };
   // 🎁 Happy Hour 2+1 voucher display helpers (design B, 2026-10-08) — minutes → "X hrs"
   // and the free-Ks "value saved" (free_mins × base_rate × multiplier / 60). Display only.
   const d2pHours = (n) => { const h = Number(n) / 60; return (Number.isInteger(h) ? h : h.toFixed(1).replace(/\.0$/, "")) + " hr" + (h === 1 ? "" : "s"); };
@@ -280,6 +348,7 @@
   // (no-initData) Android/WebView path shows the login screen.
   const authGate = ref(false); // true → show LoginScreen
   // 24h "HH:MM" → 12h "hh:mm AM/PM" (00:00→12:00 AM, 12:00→12:00 PM, 13:00→01:00 PM)
+  const fmtHM = (m) => { const n = Math.max(0, Math.floor(Number(m) || 0)); const h = Math.floor(n / 60); const mm = String(n % 60).padStart(2, "0"); return String(h).padStart(2, "0") + ":" + mm; };
   const fmt12h = (v) => {
     if (!v) return "";
     const m = String(v).trim().match(/^(\d{1,2}):(\d{2})$/);
@@ -641,10 +710,9 @@
     template: `
       <div class="pv-page">
         <van-pull-refresh v-model="refreshing" @refresh="() => load(true)">
-        <div class="pv-header">
+        <div class="pv-header psv-brandbar">
           <div>
-            <img class="pv-brand-logo" src="psvibe-logo-ui.png" alt="PS VIBE" style="height:34px;display:block" />
-            <div class="pv-tagline">Play The Game. Share The VIBE!</div>
+            <img class="pv-brand-logo" src="psvibe-logo-ui.png?v=blue2" alt="PS VIBE" />
           </div>
         </div>
         <div class="pv-header psv-home-greet" style="padding-top:0;padding-bottom:8px">
@@ -675,6 +743,18 @@
           </div>
         </div>
 
+                  <div v-if="showStockAlert" class="psv-stock-alert" @click="go('/stock-alerts')">
+            <span style="font-size:18px">⚠️</span>
+            <div style="flex:1">
+              <div style="font-weight:700;font-size:13px">Stock alert {{ stockAlerts }} ခု</div>
+              <div style="font-size:11px;opacity:.85">{{ stockAlertOut }} ကုန် · {{ stockAlertLow }} နည်း · နှိပ်ပြီး ကြည့်ပါ</div>
+            </div>
+            <van-icon name="arrow" />
+            <span class="psv-stock-alert__x" @click.stop="dismissStockAlerts" aria-label="Dismiss">
+              <van-icon name="cross" />
+            </span>
+          </div>
+
         <van-skeleton title :row="3" v-if="loading" style="margin:12px 14px" />
 
         <template v-else>
@@ -682,7 +762,8 @@
             <div class="pv-stat pv-stat--accent"><div class="pv-stat__value">{{ fKs(summary.todayRevenue) }}</div><div class="pv-stat__label">Today's Sales (Ks)</div><div v-if="summary.walletNet > 0" style="font-size:10px;color:var(--pv-muted);margin-top:2px">incl. wallet {{ fKs(summary.walletNet) }}</div></div>
             <div class="pv-stat pv-stat--ok"><div class="pv-stat__value">{{ summary.activeConsoles }}</div><div class="pv-stat__label">Active Sessions</div></div>
             <div class="pv-stat"><div class="pv-stat__value">{{ summary.bookings }}</div><div class="pv-stat__label">Bookings</div></div>
-            <div class="pv-stat pv-stat--warn"><div class="pv-stat__value">{{ summary.pendingDeposits }}</div><div class="pv-stat__label">Pending Deposits</div></div>
+            <div class="pv-stat pv-stat--warn"><div class="pv-stat__value">{{ summary.pendingBookings }}</div><div class="pv-stat__label">Pending Bookings</div></div>
+            <div v-if="summary.refundRequests > 0" class="pv-stat pv-stat--danger"><div class="pv-stat__value">{{ summary.refundRequests }}</div><div class="pv-stat__label">Refund Requests</div></div>
           </div>
           <div v-else class="pv-stats">
             <div class="pv-stat pv-stat--accent"><div class="pv-stat__value">{{ fKs(summary.todayRevenue) }}</div><div class="pv-stat__label">Today's Revenue (Ks)</div><div v-if="summary.walletNet > 0" style="font-size:10px;color:var(--pv-muted);margin-top:2px">incl. wallet {{ fKs(summary.walletNet) }}</div></div>
@@ -757,13 +838,31 @@
       const staffName = ref(PSV.getStaff().name || "");
       const webLogin = ref(PSV.usesWebLogin());
       const staffRole = ref(PSV.getStaff().role || "");
+      // Owner 2026-11-06: stock alerts badge on Home (same feed as the apps).
+      const stockAlerts = ref(0);
+      const stockAlertOut = ref(0);
+      const stockAlertLow = ref(0);
+      const stockAlertDismissed = ref(Number(localStorage.getItem("psvStockAlertDismissed") || 0));
+      const showStockAlert = computed(() => stockAlerts.value > 0 && stockAlerts.value !== stockAlertDismissed.value);
+      function dismissStockAlerts() {
+        stockAlertDismissed.value = stockAlerts.value;
+        try { localStorage.setItem("psvStockAlertDismissed", String(stockAlerts.value)); } catch (_e) {}
+      }
+      async function loadStockAlerts() {
+        try {
+          const d = PSV.unwrap(await PSV.apiCached("/api/alerts/stock", {}, 5000));
+          stockAlerts.value = Number((d && d.count) || 0);
+          stockAlertOut.value = Number((d && d.out) || 0);
+          stockAlertLow.value = Math.max(0, Number((d && d.count) || 0) - stockAlertOut.value);
+        } catch (_e) { /* badge is optional */ }
+      }
       function doLogout() { PSV.logout(); showToast("Logged out", "success"); }
       const loading = ref(true);
       const refreshing = ref(false);
-      const summary = reactive({ todayRevenue: 0, walletNet: 0, activeConsoles: 0, todaySales: 0, totalMembers: 0, bookings: 0, pendingDeposits: 0, reconcile: 0 });
+      const summary = reactive({ todayRevenue: 0, walletNet: 0, activeConsoles: 0, todaySales: 0, totalMembers: 0, bookings: 0, pendingDeposits: 0, pendingBookings: 0, refundRequests: 0, reconcile: 0 });
       const nativeMode = NATIVE;
       const initials = computed(() => String(staffName.value || "?").trim().slice(0, 2).toUpperCase());
-      const PAY_METHODS = ["Cash", "MMQR - CB"];
+      const PAY_METHODS = ["Cash", "MMQR-Wave"];
       const topup = reactive({ picker: false, dlg: false, q: "", members: [], member_id: "", member_name: "", member_tier: "", amount: 0, splits: [], payPicker: false, payAmountPicker: false, pendingMethod: "", payAmountInput: null, payColumns: PAY_METHODS.map((p) => ({ text: p, value: p })), base_rate: 10000, bonus_table: [], master_threshold: 300000, immortal_threshold: 1000000, member_total_spend: 0, busy: false });
       const topupTier = computed(() => topup.member_tier || "Warrior");
       const topupPaid = computed(() => topup.splits.reduce((s, x) => s + (Number(x.amount) || 0), 0));
@@ -900,6 +999,7 @@
       function goNotifications() { haptic("light"); router.push("/notifications"); }
 
       async function load(force) {
+        loadStockAlerts();
         // A user-initiated refresh (replay icon / pull-to-refresh) must show NEW numbers,
         // so drop the cached copies of the Home endpoints first — otherwise the 15s shared
         // cache (and the persisted localStorage one) hands back the same values and the
@@ -955,6 +1055,10 @@
             summary.bookings = arr.filter((b) => _liveSt.includes(String(b.status || "").toLowerCase()) && (!(b.date || b.booking_date) || String(b.date || b.booking_date).slice(0, 10) === today)).length;
             const _openSt = ["pending", "confirmed", "checked_in", "active"];
             summary.pendingDeposits = arr.filter((b) => _openSt.includes(String(b.status || "").toLowerCase()) && ["paid", "pending"].includes(String(b.deposit_status || "").toLowerCase())).length;
+            // Owner 2026-11-08: Home shows BOOKINGS waiting, and refund requests get
+            // their own card instead of reusing the deposit numbers.
+            summary.pendingBookings = arr.filter((b) => ["pending", "pending_check_in"].includes(String(b.status || "").toLowerCase())).length;
+            summary.refundRequests = arr.filter((b) => String(b.deposit_status || "").toLowerCase() === "refund_requested").length;
           } catch (_e) {}
         }
         loading.value = false;
@@ -972,7 +1076,7 @@
         document.removeEventListener("visibilitychange", _onVisibility);
         window.removeEventListener("psv:retry", load);
       });
-      return { staffName, webLogin, staffRole, doLogout, loading, refreshing, summary, nativeMode, initials, fKs, go, load, unread, goNotifications, topup, topupFiltered, topupTier, topupPaid, topupRemaining, topupPreview, calcTopupBonus, openTopup, openTopupEntry, pickTopup, confirmTopup, topupOpenPay, topupPickPay, topupConfirmSplit, topupRemoveSplit };
+      return { stockAlerts, stockAlertOut, stockAlertLow, showStockAlert, dismissStockAlerts, staffName, webLogin, staffRole, doLogout, loading, refreshing, summary, nativeMode, initials, fKs, go, load, unread, goNotifications, topup, topupFiltered, topupTier, topupPaid, topupRemaining, topupPreview, calcTopupBonus, openTopup, openTopupEntry, pickTopup, confirmTopup, topupOpenPay, topupPickPay, topupConfirmSplit, topupRemoveSplit };
     },
   };
 
@@ -989,8 +1093,18 @@
               <van-empty v-if="!today.length && !loadingToday" description="No sales today yet" />
               <van-cell-group v-else inset style="margin-top:8px">
                 <van-cell v-for="s in today" :key="s.id || s.voucher_no" :title="s.voucher_no || s.id"
-                  :label="labelFor(s)" is-link @click="openDetail(s)">
-                  <template #value><span class="pv-amount">{{ fKs(s.net) }} Ks</span></template>
+                  :label="labelFor(s)" :is-link="!s.tx_kind" @click="s.tx_kind ? null : openDetail(s)">
+                  <template #value>
+                    <div class="pv-valcol">
+                      <span class="pv-amount">{{ fKs(s.net) }} Ks</span>
+                      <div v-if="s.tx_kind" class="pv-paychips">
+                        <span class="pv-paychip" :class="'pv-paychip--' + s.tx_kind">{{ txKindLabel(s.tx_kind) }}<template v-if="s.payment_method"> · {{ s.payment_method }}</template></span>
+                      </div>
+                      <div v-else-if="payLegs(s).length" class="pv-paychips">
+                        <span v-for="(l, i) in payLegs(s)" :key="i" class="pv-paychip" :class="payChipClass(l.label)">{{ l.label }}</span>
+                      </div>
+                    </div>
+                  </template>
                 </van-cell>
               </van-cell-group>
             </van-pull-refresh>
@@ -1029,7 +1143,7 @@
               <van-cell title="Member" :value="memberLabel" :label="memberNameLabel" />
               <van-cell title="Staff" :value="detailSale.staff_name || '-'" />
             </van-cell-group>
-            <van-cell-group inset style="margin-top:10px" title="Amounts">
+            <van-cell-group inset style="margin-top:6px" title="Amounts">
               <van-cell title="Game" :value="fKs(detailSale.amount) + ' Ks'" />
               <van-cell v-if="foodTotal > 0" title="Food" :value="fKs(foodTotal) + ' Ks'" :label="foodLabel" />
               <van-cell v-if="Number(detailSale.discount) > 0" title="Discount" :value="'-' + fKs(detailSale.discount) + ' Ks'" />
@@ -1089,6 +1203,16 @@
           items.push({ name: "   Game amount : 0 Ks  (card)", plain: true });
         } else if (Number(s.amount)) {
           items.push({ name: "🎮 Game time", qty: 1, price: Number(s.amount) });
+        }
+        // 🎮 Controller rentals on the REPRINT path (owner 2026-10-25: "Controller
+        // မပါလာသေးဘူး"). Sales → Today → print rebuilds the voucher from the sale row;
+        // the controller ledger lives in extra_ctrl_qty / extra_ctrl_mins /
+        // extra_ctrl_amount, which this builder never rendered.
+        const _cq = Number(s.extra_ctrl_qty) || 0;
+        const _ca = Number(s.extra_ctrl_amount) || 0;
+        const _cm = Number(s.extra_ctrl_mins) || 0;
+        if (_cq > 0 || _ca > 0) {
+          items.push({ name: "🎮 Controller (" + (_cq || 1) + " လုံး · " + _cm + "m)", qty: 1, price: _ca });
         }
         const ft = Number(s.gross) - Number(s.amount);
         if (ft > 0) {
@@ -1188,6 +1312,15 @@
         return items;
       });
 
+      // Merge-safe ordering: sales + deposit/refund rows come from two tables,
+      // so sort by date+time desc (API order alone would leave deposits at the end).
+      function sortTx(arr) {
+        return (arr || []).slice().sort(function (a, b) {
+          const ka = String(a.sale_date || '') + ' ' + String(a.sale_time || '');
+          const kb = String(b.sale_date || '') + ' ' + String(b.sale_time || '');
+          return kb.localeCompare(ka);
+        });
+      }
       async function loadToday(endpoint) {
         const todayDate = PSV.todayMMT();
         const candidates = [
@@ -1198,9 +1331,9 @@
           try {
             const r = await PSV.api(url);
             const d = PSV.unwrap(r);
-            if (Array.isArray(d)) { today.value = d; break; }
-            if (d && Array.isArray(d.records)) { today.value = d.records; break; }
-            if (d && Array.isArray(d.sales)) { today.value = d.sales; break; }
+            if (Array.isArray(d)) { today.value = sortTx(d); break; }
+            if (d && Array.isArray(d.records)) { today.value = sortTx(d.records); break; }
+            if (d && Array.isArray(d.sales)) { today.value = sortTx(d.sales); break; }
           } catch (e) { /* try next */ }
         }
         loadingToday.value = false;
@@ -1233,6 +1366,9 @@
 
       // Build the van-cell label: member · time, plus food / discount detail lines.
       function labelFor(s) {
+        // 💰 Deposit / refund / forfeit rows (tx_kind from the API) have no
+        // member — show the time + who handled it instead.
+        if (s.tx_kind) return (s.sale_time || '') + ' · ' + (s.staff_name || '') + ' · ' + (s.payment_method || '');
         const lines = [(s.member_id || '-') + ' · ' + (s.sale_time || '')];
         const foodTotal = Number(s.gross) - Number(s.amount);
         if (foodTotal > 0) {
@@ -1246,7 +1382,7 @@
         if (Number(s.discount) > 0) lines.push("Discount: " + fKs(s.discount) + " Ks");
         return lines.join('\n');
       }
-      return { tab, draftsTab, removeDraftTab, restoreDraftTab, today, loadingToday, refreshing, fKs, loadToday, onSaved, labelFor,
+      return { tab, draftsTab, removeDraftTab, restoreDraftTab, today, loadingToday, refreshing, fKs, loadToday, onSaved, labelFor, payLabel, payLegs, payChipClass, txKindLabel,
                detailSale, detailOpen, openDetail, closeDetail, memberLabel, memberNameLabel, foodTotal, foodLabel, printingDetail, doPrintDetail };
     },
   };
@@ -1331,7 +1467,7 @@
               <van-icon name="cross" style="color:var(--pv-danger);padding:4px;margin-left:4px" @click="removeFood(i)" />
             </div>
           </div>
-          <van-empty v-else image-size="48" description="No food items yet — tap below to add" style="padding:8px 0" />
+          <div v-else style="display:flex;align-items:center;justify-content:center;gap:6px;padding:8px 10px;color:var(--pv-muted);font-size:12px;line-height:1.2"><van-icon name="orders-o" size="15" /><span>No food items yet — tap “+ Add Food”</span></div>
           <van-button size="small" plain type="primary" icon="cart-o" style="width:100%;margin-top:4px" @click="openFoodPicker">+ Add Food</van-button>
         </div>
 
@@ -1339,6 +1475,13 @@
         <van-cell-group inset style="margin-top:10px" title="Amounts">
           <van-cell title="Game" :value="fKs(gameDisplayKs) + ' Ks'" />
           <van-cell title="Food" :value="fKs(form.food_total) + ' Ks'" />
+          <!-- 🎮 controller rentals: one line per rental, each with its own used time -->
+          <template v-if="ctrlRows.length">
+            <van-cell v-for="(r, i) in ctrlRows" :key="'c' + i"
+                      :title="'🎮 Controller ' + (i + 1) + ' · ' + r.qty + ' လုံး · ' + r.mins + 'm'"
+                      :value="fKs(r.amount) + ' Ks'" />
+            <van-cell title="⏱ Used time" :value="effectiveMins + ' min'" />
+          </template>
           <van-cell title="Subtotal" :value="fKs(subtotalKs) + ' Ks'" />
           <van-cell v-for="(b, i) in discountLines" :key="'d' + i" :title="b.label">
             <template #value><span style="color:var(--pv-success)">{{ b.amount < 0 ? '-' + fKs(-b.amount) : fKs(b.amount) }}</span></template>
@@ -1547,12 +1690,13 @@
       </div>
     `,
     setup(_, { emit }) {
-      const PAY_METHODS = ["Cash", "MMQR - CB"];
+      const PAY_METHODS = ["Cash", "MMQR-Wave"];
       const form = reactive({
         voucher_no: PSV.genVoucherNo(), member_search: "", member_id: "",
         console_id: "", game_name: "", mins: 0, base_rate: 0, multiplier: 1.0,
         game_amt: 0, food_items: "", food_total: 0, discount: 0, payment_method: "Cash",
         payment_splits: [],
+        session_id: null,  // 🎮 console session this voucher settles (controller ledger key)
         adjust: 0,  // session voucher: bounded −10..+10 adjustment on actual mins
       });
       // ↩️ Deposit redeem (WAVE 1 → completed in WAVE 2): a booking flagged from the
@@ -1580,6 +1724,7 @@
           form.mins = 0; form.game_amt = 0; form.base_rate = 0; form.multiplier = 1.0;
           form.food_items = ""; form.food_total = 0; form.discount = 0;
           form.payment_method = "Cash"; form.payment_splits = []; form.adjust = 0;
+          form.session_id = null;
           form.voucher_no = PSV.genVoucherNo();
           foodLines.value = [];
           recomputeFood();
@@ -1592,6 +1737,12 @@
       }
       function gotoDrafts() { haptic("light"); router.push("/drafts"); }
       let restoredDraftId = null;
+      // Anti-duplicate: a manual save clears the form immediately and blocks the
+      // leave-tab auto-save for a few seconds, otherwise both paths wrote a draft
+      // (owner 2026-10-25: "draft vouchers ထဲ နှစ်စောင် ပြနေတယ်").
+      let draftSaving = false;
+      let lastDraftAt = 0;
+
       async function saveDraft() {
         const bits = [];
         if (form.member_id) bits.push(form.member_id);
@@ -1608,13 +1759,20 @@
           // charges the customer the FULL amount (BK#4114 / V-WEB-20261015163319-965).
           deposit: depositRedeem.value ? { booking_id: depositRedeem.value.booking_id, amount: Number(depositRedeem.value.amount) || 0, method: depositRedeem.value.method || "", applied: !!depositApplied.value } : null,
         };
-        await DraftStore.save(snap);
-        loadDrafts();
-        notifyDraftsChanged();
+        if (draftSaving) return;
+        draftSaving = true;
+        lastDraftAt = Date.now();
+        resetSale();                 // clear now → the leave-hook cannot save a 2nd copy
         draftOpen.value = false;
         haptic("medium");
-        resetSale();
         showToast("Draft saved ✓ — form cleared", "success");
+        try {
+          await DraftStore.save(snap);
+          loadDrafts();
+          notifyDraftsChanged();
+        } finally {
+          draftSaving = false;
+        }
       }
       function restoreDraft(d) {
         if (!d) return;
@@ -1623,6 +1781,17 @@
         form.payment_splits = JSON.parse(JSON.stringify(f.payment_splits || []));
         foodLines.value = JSON.parse(JSON.stringify(d.food || []));
         try { recomputeFood(); } catch (_e) {}
+        // 💳 Re-attach the member wallet when a member draft is restored.
+        // (owner 2026-10-25: "Wallet ထဲက ဘာလို့ မနှုတ်တာလဲ") — restoreDraft only copied
+        // form fields, so wallet.is_member stayed false and the whole bill fell back to
+        // cash instead of being deducted from the member's minute balance.
+        try {
+          const _mid = String(form.member_id || "").trim();
+          if (_mid && !/^0?\s*\(guest\)$/i.test(_mid) && _mid.toLowerCase() !== "guest") {
+            setWalletMember(_mid);
+            try { scheduleCalc(); } catch (_e2) {}
+          }
+        } catch (_e) {}
         // ↩️ 2026-10-15: restore the deposit redemption link carried by the draft,
         // then re-probe (safety net) so an unredeemed verified deposit is re-flagged.
         if (d.deposit && Number(d.deposit.amount) > 0) {
@@ -1632,6 +1801,7 @@
         }
         try { probeDeposits(); } catch (_e3) {}
         restoredDraftId = d.id;
+        try { loadCtrlRows(); } catch (_e3) {}
         // Consumed into the form → remove from server + local list (same as old localStorage behavior).
         DraftStore.remove(d.id);
         saleDrafts.value = saleDrafts.value.filter(function (x) { return x.id !== d.id; });
@@ -1859,7 +2029,7 @@
       const discountLines = computed(() => (serverCalc.value && Array.isArray(serverCalc.value.breakdown)) ? serverCalc.value.breakdown : []);
       // 🎁 2+1 auto-promo (server-computed) — for the inline free-minutes banner.
       const d2p = computed(() => (serverCalc.value && serverCalc.value.duration_2plus1) || null);
-      const payableBeforeDeposit = computed(() => serverCalc.value ? (Number(serverCalc.value.net_total) || 0) : Math.max(0, rawCash.value - (Number(form.discount) || 0)));
+      const payableBeforeDeposit = computed(() => (serverCalc.value ? (Number(serverCalc.value.net_total) || 0) : Math.max(0, rawCash.value - (Number(form.discount) || 0))) + ctrlTotal.value);
       // Cash due = server total − applied deposit (Boss: Net Total = the money to pay)
       const cashNetTotal = computed(() => Math.max(0, payableBeforeDeposit.value - depositAppliedAmt.value));
       // Auto-calc game amount instantly whenever mins/adjust/base_rate/multiplier change (no Auto button needed)
@@ -1985,6 +2155,7 @@
             pickGuest();
             if (_pMname && _pMname !== "Guest" && _pMname !== "0 (Guest)") form.customer_name = _pMname;
           }
+          if (pending.session_id) { try { form.session_id = pending.session_id; } catch (_e5) {} }
           form.mins = Number(pending.mins) || 0;
           form.adjust = 0;
           sessionLocked.value = true;  // 🔒 session-end voucher: mins locked, only ±10 adjust allowed
@@ -2027,6 +2198,31 @@
         }
       }
       onMounted(() => { loadRefs().then(() => scheduleCalc()); loadPromos(); loadActiveBookings(); });
+      // 🎮 Controller-rental breakdown for the voucher (owner 2026-10-25):
+      // one row per rental event, each with its own used minutes (rent → return/now).
+      const ctrlRows = ref([]);
+      // sum of the controller rentals shown in the breakdown — displayed in the
+      // voucher Total; the SERVER also settles the ledger at save time, so this is
+      // display-only (never added to the payload's net_total, or it would double-count).
+      const ctrlTotal = computed(() => ctrlRows.value.reduce((a, r) => a + (Number(r.amount) || 0), 0));
+      function loadCtrlRows() {
+        let sid = 0;
+        try { sid = Number(form.session_id || sessionBookingId.value || 0); } catch (_e) { sid = 0; }
+        if (!sid) { ctrlRows.value = []; return; }
+        PSV.apiCached("/api/sessions/" + sid + "/controllers", {}, 5000).then(function (res) {
+          const d = PSV.unwrap(res) || {};
+          const items = d.items || [];
+          ctrlRows.value = items.map(function (r) {
+            const closed = !!r.ended_at;
+            return {
+              qty: Number(r.qty || 0),
+              mins: closed ? Number(r.minutes || 0) : Number(r.live_minutes || 0),
+              amount: closed ? Number(r.amount || 0) : Number(r.live_amount || 0),
+            };
+          });
+        }).catch(function () { ctrlRows.value = []; });
+      }
+
       // Draft opened from the Draft vouchers screen / the Sales Drafts tab.
       function applyPendingDraft() {
         try {
@@ -2045,6 +2241,7 @@
       ));
       function autoSaveDraft() {
         if (!isDirty.value) return;
+        if (draftSaving || (Date.now() - lastDraftAt) < 4000) return;   // just saved manually
         const bits = [];
         if (form.member_id) bits.push(form.member_id);
         else if (form.member_search) bits.push(form.member_search);
@@ -2064,7 +2261,7 @@
       onMounted(() => { saleLeaveHook = autoSaveDraft; });
       onUnmounted(() => { if (saleLeaveHook === autoSaveDraft) saleLeaveHook = null; });
 
-      onMounted(() => { applyPendingDraft(); window.addEventListener("psv:draft", applyPendingDraft); });
+      onMounted(() => { applyPendingDraft(); loadCtrlRows(); window.addEventListener("psv:draft", applyPendingDraft); });
       onUnmounted(() => { window.removeEventListener("psv:draft", applyPendingDraft); });
       // 🚩 WAVE 2: proactive in-session detection + verified-deposit lookup on picks
       async function probeDeposits() {
@@ -2135,6 +2332,10 @@
       function pickConsole(c) {
         form.console_id = c.console_id || c.id; consolePicker.value = false;
         sessionBookingId.value = c.booking_id || null;
+        // 🎮 keep the console's session id on the form (server settles the controller
+        // ledger from it; without it a controller-only bill reads as cash due 0)
+        try { form.session_id = c.session_id || form.session_id || null; } catch (_e6) {}
+        try { loadCtrlRows(); } catch (_e4) {}
         probeDeposits(); loadActiveBookings();
         const cid = form.console_id;
         // 📥 Prefill existing session food cart when an active console is picked mid-session
@@ -2204,7 +2405,10 @@
           const netAfterDiscount = sc ? (Number(sc.net_total) || 0) : Math.max(0, rawCash.value - (Number(form.discount) || 0));
           const discTotal = sc ? (Number(sc.total_discount) || 0) : (Number(form.discount) || 0);
           const depAmt = depositAppliedAmt.value;
-          const payableNow = Math.max(0, netAfterDiscount - depAmt);
+          // 🩹 2026-10-25 (owner: "Payments total 1,250 > Cash due 0"): the guard MUST use
+          // the same cash due the screen shows — net_total + controller rentals − deposit.
+          // ctrlTotal was missing, so a wallet-covered game + controller rental read as 0.
+          const payableNow = Math.max(0, Number(cashNetTotal.value) || 0);
 
           // 🪙 Wallet settle (mirror sale bot launch_session_sale / confirm_summary):
           //    sufficient → wallet covers game (NO cash for game); insufficient → cash-down shortfall.
@@ -2246,7 +2450,10 @@
           const cart = cartForCalc();
           const payload = {
             voucher_no: form.voucher_no, member_id: member_id,
-            console_id: form.console_id, mins: form.mins, base_rate: form.base_rate,
+            // ⏱️ 2026-11-05 (Osmo: "session-end voucher adjust mins အလုပ်မလုပ်"):
+            // send the ADJUSTED minutes so the saved sale, the reprint ("Mins: X" note),
+            // the controller proration and any server re-pricing all match the screen.
+            console_id: form.console_id, mins: effectiveMins.value, mins_base: Number(form.mins) || 0, mins_adjust: Number(form.adjust) || 0, base_rate: form.base_rate,
             multiplier: form.multiplier, game_amt: final_game_amt,
             food_items: foodLines.value.map((l) => ({ name: l.name, qty: Number(l.qty) || 0, subtotal: (Number(l.qty) || 0) * (Number(l.price) || 0) })),
             food_total: form.food_total, discount: Number(form.discount) || 0, net_total: Math.max(0, rawCash.value - (Number(form.discount) || 0)),
@@ -2268,6 +2475,10 @@
             effective_cost_mins: cart.effective_cost_mins || 0,
             gross_total: (Number(final_game_amt) || 0) + (Number(form.food_total) || 0),
             booking_id: bookingIdOut.value,
+            // 🎮 controller ledger key — the server settles open rentals + adds the
+            // amount to net_total; without it the server-side over-payment guard
+            // would compare the tender against a game-only total.
+            session_id: form.session_id || null,
             client_ref: saleRef,
           };
           const res = PSV.unwrap(await PSV.apiCached("/api/sales/record", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) }));
@@ -2296,6 +2507,15 @@
             if (effectiveMins.value > 0 || (Number(form.game_amt) || 0) > 0) {
               vItems.push({ name: "🎮 " + (form.game_name || "Game time") + " (" + effectiveMins.value + "m)", qty: 1, price: Number(form.game_amt) || 0 });
             }
+            // 🎮 controller rentals MUST print (owner 2026-10-25: "Print မှာ controller
+            // အတွက်မပါဘူး") — one line per rental with its own used time + amount.
+            (ctrlRows.value || []).forEach((r, i) => {
+              const _ca = Number(r.amount) || 0;
+              if (_ca > 0) vItems.push({
+                name: "🎮 Controller " + (i + 1) + " · " + (Number(r.qty) || 1) + " လုံး · " + (Number(r.mins) || 0) + "m",
+                qty: 1, price: _ca,
+              });
+            });
             for (const fl of foodLines.value) {
               const nm = (fl.name || "").trim(); const q = Number(fl.qty) || 0; const p = Number(fl.price) || 0;
               if (nm && q > 0) vItems.push({ name: "🍜 " + nm, qty: q, price: p });
@@ -2354,14 +2574,29 @@
             if (restoredDraftId) { try { deleteDraft(restoredDraftId); } catch (_e) {} restoredDraftId = null; }
             pendingSaved.value = true;   // emit("saved") fires when the voucher popup closes
           }
-        } catch (e) { showToast("Error: " + e.message, "fail"); }
+        } catch (e) {
+          // Server refused the save (409 over-payment after a promo re-price). Adjust
+          // the single payment leg to the server's payable so the next tap succeeds
+          // instead of the cashier guessing the amount (2026-12-04 C-04).
+          const _pd = (e && e.body && e.body.detail) ? e.body.detail : null;
+          if (e && e.status === 409 && _pd && _pd.payable != null) {
+            const _pay = Number(_pd.payable) || 0;
+            try { await runCalc(); } catch (_e) {}
+            if (Array.isArray(form.payment_splits) && form.payment_splits.length === 1) {
+              form.payment_splits[0].amount = _pay;
+            }
+            showToast("ဈေးနှုန်း ကွာဟသွားတယ် — payment ကို " + fKs(_pay) + " သို့ ညှိပြီး ပြန် Save ပါ", "warning");
+          } else {
+            showToast("Error: " + e.message, "fail");
+          }
+        }
         finally { submitting.value = false; }
       }
 
       return { form, wallet, walletLoading, sessionLocked, effectiveMins, effectiveCostMins, gameValueKs, isMember, walletSufficient, shortfallKs, cashNetTotal, netTotal, autoGameAmt, paidTotal, splitRemaining, overpaid, members, consoles: consolesList, memberPicker, consolePicker, gamePicker, foodPicker, payPicker, payAmountPicker, pendingMethod, payAmountInput, memberQuery, submitting, filteredMembers, payColumns, gameColumns, foodGroups, foodLines, qtyOf, setFoodQty, removeFood, openConsole, pickMember, pickGuest, pickConsole, pickGame, pickPay, pickPayMethod, openPayMethod, confirmSplit, removeSplit, openFoodPicker, submit, voucherOpen, lastVoucher, printing, doPrintVoucher, fKs, d2pHours, d2pFreeKs, depositRedeem, clearRedeem,
         saleDrafts, draftOpen, saveDraft, restoreDraft, deleteDraft, openDrafts, gotoDrafts, resetSale,
                // ── WAVE 2: promo / coupon / discount / deposit / in-session guard ──
-               sessionWarn, depositLinkWarn, depositApplied, depositAppliedAmt, applyDeposit, promos, promoOpen, promo, promoText, openPromo, pickPromo, clearPromo, focOpen, focItem, pickFoc, coupon, applyCoupon, clearCoupon, calcStatus, discountLines, d2p, subtotalKs, gameDisplayKs, totalDiscountKs, payableBeforeDeposit, rawCash, scheduleCalc };
+               sessionWarn, depositLinkWarn, depositApplied, depositAppliedAmt, applyDeposit, promos, promoOpen, promo, promoText, openPromo, pickPromo, clearPromo, focOpen, focItem, pickFoc, coupon, applyCoupon, clearCoupon, calcStatus, discountLines, d2p, subtotalKs, gameDisplayKs, totalDiscountKs, payableBeforeDeposit, rawCash, scheduleCalc, ctrlRows, ctrlTotal };
     },
   };
 
@@ -2554,7 +2789,7 @@
     `,
     setup() {
       // Same method set as the Sale voucher payment picker (active = Cash + MMQR - CB).
-      const PAY_METHODS = ["Cash", "MMQR - CB"];
+      const PAY_METHODS = ["Cash", "MMQR-Wave"];
       // Member-card default = 90,000 Ks / 600 mins (owner Osmo, 2026-10-14) — auto-filled.
       const DEFAULT_MINS = 600;
       const DEFAULT_AMOUNT = 90000;
@@ -2770,7 +3005,6 @@
                 </template>
               </div>
             </div>
-            <div class="psv-tl-foot">{{ bookings.length }} booking(s) · {{ dayLabel }}</div>
           </div>
         </van-pull-refresh>
       </div>
@@ -2930,14 +3164,19 @@
         const r = minutesOf(b);
         if (!r) return "—";
         if (isNarrow(b)) return tlFmt(r.st);
-        const openEnd = !(Number(b.durationMins || b.duration_mins || b.planned_duration_mins) > 0) && tlMin(b.endTime || b.end_time || b.planned_end) == null;
-        return tlFmt(r.st) + "–" + (openEnd ? "-" : tlFmt(r.end));
+        // 2026-11-30: the backend used to send end = start for no-timer rows.
+        const _pe = tlMin(b.endTime || b.end_time || b.planned_end);
+        const _live = ["active","checked_in","in_progress","running","live"].indexOf(String(b.status || "").toLowerCase()) >= 0;
+        const openEnd = !(Number(b.planned_duration_mins || b.durationMins || b.duration_mins) > 0) && (_live || _pe == null || _pe <= r.st);
+        return tlFmt(r.st) + "–" + (openEnd ? "∞" : tlFmt(r.end));
       }
       function range(b) {
         const r = minutesOf(b);
         if (!r) return "—";
-        const openEnd = !(Number(b.durationMins || b.duration_mins || b.planned_duration_mins) > 0) && tlMin(b.endTime || b.end_time || b.planned_end) == null;
-        return tlFmt(r.st) + "–" + (openEnd ? "-" : tlFmt(r.end));
+        const _pe2 = tlMin(b.endTime || b.end_time || b.planned_end);
+        const _live2 = ["active","checked_in","in_progress","running","live"].indexOf(String(b.status || "").toLowerCase()) >= 0;
+        const openEnd = !(Number(b.planned_duration_mins || b.durationMins || b.duration_mins) > 0) && (_live2 || _pe2 == null || _pe2 <= r.st);
+        return tlFmt(r.st) + "–" + (openEnd ? "∞" : tlFmt(r.end));
       }
       function utilOf(cid) {
         const list = blocksOf(cid).filter((b) => TL_DEAD.indexOf(bkKey(b.status)) < 0);
@@ -3208,6 +3447,20 @@
               <div class="psv-reason__main"><div class="psv-reason__t">{{ r.text }}</div><div class="psv-reason__s">{{ r.note }}</div></div>
             </div>
             <van-field v-if="reasonPick === 'other'" v-model="reasonNote" rows="2" autosize type="textarea" placeholder="Type a reason…" />
+            <template v-if="reasonMode === 'cancel' && cancelCanRefund">
+              <van-cell-group inset style="margin-top:10px">
+                <van-cell center title="Deposit ပြန်ပေး" :label="cancelRefundLabel">
+                  <template #right-icon><van-switch v-model="cancelRefund" size="20px" /></template>
+                </van-cell>
+              </van-cell-group>
+              <div v-if="cancelRefund" style="margin-top:6px">
+                <div class="psv-reason" v-for="m in refundMethods" :key="m.value" :class="{ 'is-on': cancelRefundMethod === m.value }" @click="cancelRefundMethod = m.value">
+                  <div class="psv-reason__radio"></div>
+                  <div class="psv-reason__main"><div class="psv-reason__t">{{ m.label }}</div></div>
+                </div>
+                <div style="font-size:11px;color:var(--pv-muted);padding:6px 4px">ရွေးထားတဲ့ account ကနေ ထွက်ပြီး balance မှာ ချိတ်မယ်</div>
+              </div>
+            </template>
             <div class="psv-btn-row" style="margin-top:12px">
               <button class="psv-btn psv-btn--ghost psv-btn--block" @click="reasonOpen = false">Cancel</button>
               <button class="psv-btn psv-btn--danger psv-btn--block" :disabled="!reasonPick" @click="confirmReason">Confirm</button>
@@ -3240,6 +3493,7 @@
             <template v-else-if="proof.isImg">
               <div v-if="proof.imgLoading" class="psv-proof-spin"><span class="psv-proof-spin__c"></span><span class="psv-proof-spin__t">SS ဖွင့်နေသည်…</span></div>
               <img v-else-if="proof.imgUrl" :src="proof.imgUrl" class="psv-proof-img" @click="maybeProofFull" />
+              <div v-if="proof.imgUrl" class="psv-proof-hint">Tap လုပ်ရင် အပြည့်မြင်ရမယ် · အပြင် နှစ်ချက်နှိပ်ရင် ချိန်ညှိနိုင်</div>
               <div v-else class="psv-card">
                 <div class="psv-field-label">SS ဖွင့်လို့ မရပါ — ပြန်စမ်းပါ</div>
                 <div v-if="proof.imgError" style="font-size:12px;color:var(--pv-muted);margin-top:4px;word-break:break-all">{{ proof.imgError }}</div>
@@ -3252,9 +3506,10 @@
           </div>
         </van-popup>
 
-        <!-- Deposit proof — full-screen viewer (native shell only) -->
-        <div v-if="proofFull" class="psv-proof-full" @click="proofFull = false">
-          <img :src="proof.imgUrl" class="psv-proof-full__img" />
+        <!-- Deposit proof — full-screen viewer (all platforms, owner 2026-10-25) -->
+        <div v-if="proofFull" class="psv-proof-full" @click.self="proofFull = false">
+          <button class="psv-proof-full__close" @click.stop="proofFull = false" aria-label="Close">✕</button>
+          <img :src="proof.imgUrl" class="psv-proof-full__img" @click.stop />
         </div>
 
         <!-- New booking (kept from previous pass) -->
@@ -3267,7 +3522,7 @@
         <van-popup v-model:show="editOpen" position="bottom" round class="psv-sheet" :style="{ maxHeight: '90vh' }">
           <div class="psv-sheet__handle"></div>
           <div class="psv-sheet__body" v-if="editTarget">
-            <div class="psv-sheet-title">✏️ Edit time / console — BK#{{ editTarget.id }}</div>
+            <div class="psv-sheet-title">{{ editApprove ? "✅ Approve & edit" : "✏️ Edit time / console" }} — BK#{{ editTarget.id }}</div>
             <van-cell-group inset>
               <van-field :model-value="editForm.console_id || 'Select console'" label="Console" placeholder="Select console" is-link readonly @click="openEditConsole" />
               <van-field v-model="editForm.date" label="Date (YYYY-MM-DD)" placeholder="2026-09-26" @update:model-value="scheduleConflictCheck" />
@@ -3280,7 +3535,7 @@
             <div v-else-if="editChecking" style="padding:0 16px;font-size:12px;color:var(--pv-muted)">Checking conflicts…</div>
             <div class="psv-btn-row" style="margin-top:12px">
               <button class="psv-btn psv-btn--ghost psv-btn--block" @click="editOpen = false">Cancel</button>
-              <button class="psv-btn psv-btn--primary psv-btn--block" :disabled="editConflict || editSaving" @click="saveReschedule">Save changes</button>
+              <button class="psv-btn psv-btn--primary psv-btn--block" :disabled="editConflict || editSaving" @click="saveReschedule">{{ editApprove ? "Approve" : "Save changes" }}</button>
             </div>
           </div>
         </van-popup>
@@ -3321,12 +3576,26 @@
       const reasonPick = ref("");
       const reasonNote = ref("");
       const reasonTarget = ref(null);
+      // 2026-11-21 (Osmo): cancel can refund the deposit with a chosen account
+      const cancelRefund = ref(false);
+      const cancelRefundMethod = ref("cash");
+      const cancelCanRefund = computed(() => {
+        const b = reasonTarget.value;
+        if (!b) return false;
+        const amt = Number(b.deposit_amount || 0);
+        const st = String(b.deposit_status || "").toLowerCase();
+        return amt > 0 && ["verified", "paid", "forfeited", "refund_requested"].includes(st);
+      });
+      const cancelRefundLabel = computed(() => {
+        const amt = Number((reasonTarget.value || {}).deposit_amount || 0);
+        return amt > 0 ? amt.toLocaleString() + " Ks" : "";
+      });
       const refundOpen = ref(false);
       const refundPick = ref("");
       const refundTarget = ref(null);
       const refundMethods = [
         { value: "cash", label: "💵 Cash" },
-        { value: "mmqr_cb", label: "🏦 MMQR - CB" },
+        { value: "mmqr_wave", label: "🏦 MMQR-Wave" },
       ];
       const proofOpen = ref(false);
       const proofFull = ref(false);
@@ -3334,6 +3603,7 @@
 
       // ── Reschedule (edit time / console) state ──
       const editOpen = ref(false);
+      const editApprove = ref(false);  // 2026-11-21 (Osmo): approve + edit console/date/time
       const editTarget = ref(null);
       const editConsoles = ref([]);
       const editConsolePicker = ref(false);
@@ -3529,8 +3799,9 @@
       }
 
       async function doApprove(b) {
-        const okc = await confirmBox("Approve booking?", "Approve BK#" + b.id + " (" + (b.customerName || "Guest") + "). The customer will be notified on Telegram.", "Approve", "Cancel");
-        if (!okc) return;
+        // 2026-11-21 (Osmo): open the prefilled console/date/time form before approving.
+        openApproveEdit(b);
+        return;
         busy.value = b.id;
         try {
           await PSV.apiCached("/api/bookings/" + b.id + "/status", { method: "PATCH", headers: HJSON, body: JSON.stringify({ status: "confirmed", staffName: psvStaffName() }) });
@@ -3577,7 +3848,7 @@
       function openRefund(b) {
         refundTarget.value = b;
         const m = bkKey(b.deposit_method || b.depositMethod);
-        refundPick.value = (m === "mmqr_cb") ? "mmqr_cb" : "cash";
+        refundPick.value = (m === "mmqr_wave" || m === "mmqr_cb") ? "mmqr_wave" : "cash";
         refundOpen.value = true;
         haptic("light");
       }
@@ -3617,8 +3888,8 @@
         } finally { proof.imgLoading = false; }
       }
       function maybeProofFull() {
-        // Full-screen viewer is a native-shell affordance only (Telegram stays as-is).
-        try { if (!document.documentElement.classList.contains("psv-native")) return; } catch (_e) { return; }
+        // Owner 2026-10-25: "view proof က ကြည့်ရတာ အဆင်မပြုဘူး" → the proof must be
+        // readable everywhere, so the full-screen viewer is no longer native-only.
         if (proof.imgUrl) { proofFull.value = true; haptic("light"); }
       }
       function showProof(b) {
@@ -3637,7 +3908,12 @@
         if (proof.isImg) loadProof();
       }
 
-      function openReason(mode, b) { reasonMode.value = mode; reasonPick.value = ""; reasonNote.value = ""; reasonTarget.value = b; reasonOpen.value = true; haptic("light"); }
+      function openReason(mode, b) {
+        reasonMode.value = mode; reasonPick.value = ""; reasonNote.value = ""; reasonTarget.value = b;
+        cancelRefund.value = false;
+        cancelRefundMethod.value = String((b && (b.deposit_method || "cash")) || "cash").toLowerCase();
+        reasonOpen.value = true; haptic("light");
+      }
       async function confirmReason() {
         const b = reasonTarget.value;
         if (!b || !reasonPick.value) return;
@@ -3657,9 +3933,17 @@
             showToast("Rejected ❌", "success");
             await afterMutation(b.id, { status: "rejected" });
           } else {
+            let refunded = false;
+            // 2026-11-21 (Osmo): refund BEFORE the cancel (cancel flips paid -> none).
+            if (cancelRefund.value && cancelCanRefund.value) {
+              try {
+                await PSV.api("/api/bookings/" + b.id + "/refund", { method: "POST", headers: HJSON, body: JSON.stringify({ refund_method: cancelRefundMethod.value }) });
+                refunded = true;
+              } catch (_re) { refunded = false; }
+            }
             await PSV.apiCached("/api/bookings/cancel", { method: "POST", headers: HJSON, body: JSON.stringify({ id: b.id, booking_id: b.id, reason: label, staff_name: psvStaffName() }) });
-            showToast("Cancelled ⛔", "success");
-            await afterMutation(b.id, { status: "cancelled" });
+            showToast(refunded ? "Cancelled ⛔ · Deposit refunded" : "Cancelled ⛔", "success");
+            await afterMutation(b.id, { status: "cancelled", deposit_status: refunded ? "refunded" : undefined });
           }
         } catch (e) { showToast("Failed: " + e.message, "fail"); }
         finally { busy.value = null; }
@@ -3667,6 +3951,7 @@
 
       // ── Reschedule (edit time / console) ──
       function openEdit(b) {
+        editApprove.value = false;
         editTarget.value = b;
         editForm.console_id = b.console_id || b.consoleType || "";
         editForm.date = String(b.date || b.booking_date || PSV.todayMMT()).slice(0, 10);
@@ -3680,6 +3965,13 @@
         haptic("light");
         scheduleConflictCheck();
       }
+      // 2026-11-21 (Osmo): approving a PENDING booking opens the same form,
+      // prefilled with the original console/date/time/duration.
+      function openApproveEdit(b) {
+        openEdit(b);
+        editApprove.value = true;
+      }
+
       async function loadEditConsoles() {
         try { const d = PSV.unwrap(await PSV.apiCached("/api/fetch_console_status")); editConsoles.value = (d && d.consoles) || []; } catch (_e) { editConsoles.value = []; }
       }
@@ -3730,6 +4022,17 @@
         if (editConflict.value) { showToast(editConflict.value, "fail"); return; }
         editSaving.value = true;
         try {
+          if (editApprove.value) {
+            // Approve + apply the edits in one call (server validates conflicts/blocks).
+            await PSV.api("/api/bookings/" + b.id + "/status", { method: "PATCH", headers: HJSON,
+              body: JSON.stringify({ status: "confirmed", staffName: psvStaffName(),
+                consoleId: cid, date: date, time_slot: ts, duration_mins: dur }) });
+            haptic("medium"); showToast("Approved ✓ BK#" + b.id, "success");
+            editApprove.value = false;
+            editOpen.value = false;
+            await afterMutation(b.id, { status: "confirmed", console_id: cid, date: date, timeSlot: ts, durationMins: dur });
+            return;
+          }
           await PSV.apiCached("/api/bookings/" + b.id + "/reschedule", { method: "POST", headers: HJSON, body: JSON.stringify({ console_id: cid, date: date, time_slot: ts, duration_mins: dur, staff_name: psvStaffName() }) });
           haptic("medium"); showToast("Booking updated ✓", "success");
           editOpen.value = false;
@@ -3765,9 +4068,10 @@
       return { chips: CHIPS, chip, chipHint, emptyText, chipLabel, refundCount, rows, loading, refreshing, busy, detail, detailOpen, newOpen,
         view, setView, onPickTimeline,
         reasonOpen, reasonMode, reasonPick, reasonNote, reasonList, proofOpen, proof, proofFull, loadProof, maybeProofFull,
+        cancelRefund, cancelRefundMethod, cancelCanRefund, cancelRefundLabel,
         refundOpen, refundPick, refundMethods, confirmRefund, openRefund,
         editOpen, editTarget, editForm, editConsoles, editConsolePicker, editTimePicker, editTimeColumns, editChecking, editConflict, editSaving,
-        openEdit, openEditConsole, pickEditConsole, pickEditTime, scheduleConflictCheck, saveReschedule,
+        openEdit, openApproveEdit, editApprove, openEditConsole, pickEditConsole, pickEditTime, scheduleConflictCheck, saveReschedule,
         bkStatus, depositText, depRef, endLabel, cardActions, detailActions, setChip, goNew, onSaved, load, openDetail, runAction, confirmReason, fmt12h };
     },
   };
@@ -3830,8 +4134,8 @@
       </div>
     `,
     setup(_, { emit }) {
-      const DEP_METHODS = ["mmqr_cb"];
-      const form = reactive({ customer_name: "", member_id: "", console_id: "", game_name: "", booking_date: PSV.todayMMT(), start_time: "", duration_mins: 60, add_deposit: false, deposit_amount: 0, deposit_method: "mmqr_cb", notes: "" });
+      const DEP_METHODS = ["mmqr_wave", "cash"];
+      const form = reactive({ customer_name: "", member_id: "", console_id: "", game_name: "", booking_date: PSV.todayMMT(), start_time: "", duration_mins: 60, add_deposit: false, deposit_amount: 0, deposit_method: "mmqr_wave", notes: "" });
       const consoles = ref([]);
       const consolePicker = ref(false);
       const depPicker = ref(false);
@@ -3843,7 +4147,7 @@
       const submitting = ref(false);
       const gamesList = ref([]);
       const depColumns = DEP_METHODS.map((p) => ({ text: fmtDepositMethod(p), value: p }));
-      function fmtDepositMethod(m) { if (!m) return ""; const s = String(m); return s === "aya_pay" ? "AYA PAY" : s === "mmqr_cb" ? "MMQR - CB" : s.toUpperCase(); }
+      function fmtDepositMethod(m) { if (!m) return ""; const s = String(m); return s === "aya_pay" ? "AYA PAY" : s === "mmqr_cb" ? "MMQR - CB" : s === "mmqr_wave" ? "MMQR-Wave" : s === "cash" ? "Cash" : s.toUpperCase(); }
       const gameColumns = computed(() => gamesList.value.map((g) => ({ text: g.game_title || g.title || g.name, value: g.game_title || g.title || g.name })));
       // WAVE 5b — premium picker item lists (same members/games arrays; markup only).
       const memberPickItems = computed(() => members.value.map((m) => ({
@@ -3916,6 +4220,17 @@
           const body = { customer_name: form.customer_name, member_id: form.member_id, console_id: form.console_id, game_name: form.game_name, booking_date: form.booking_date, start_time: form.start_time, duration_mins: form.duration_mins, notes: form.notes };
           if (form.add_deposit) { body.add_deposit = true; body.deposit_amount = form.deposit_amount; body.deposit_method = form.deposit_method; }
           const res = PSV.unwrap(await PSV.apiCached("/api/bookings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }));
+          // 2026-11-30 (Osmo): staff take the deposit in person, so verify it
+          // immediately — otherwise every such booking needed a manual verify.
+          if (form.add_deposit && res && res.booking_id) {
+            try {
+              await PSV.api("/api/bookings/" + encodeURIComponent(res.booking_id) + "/deposit/verify", {
+                method: "PATCH",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ verified_by: psvStaffName(), deposit_amount: Number(form.deposit_amount) })
+              });
+            } catch (_e) { /* booking is saved; verify can be retried in the dashboard */ }
+          }
           showToast("Booking saved ✓" + (res && res.booking_id ? " BK#" + res.booking_id : ""), "success");
           form.customer_name = ""; form.member_id = ""; form.console_id = ""; form.game_name = ""; form.start_time = ""; form.duration_mins = 60; form.add_deposit = false; form.deposit_amount = 0; form.notes = "";
           emit("saved");
@@ -4047,7 +4362,7 @@
         </div>
         <div style="height:18px"></div>
         <button class="psv-btn psv-btn--danger psv-btn--block" style="margin-top:6px" @click="logout">🚪 Log out</button>
-        <div class="psv-foot">PS VIBE Staff · Play The Game. Share The VIBE!</div>
+        <div class="psv-foot">PS VIBE Staff</div>
       </div>
     `,
     setup() {
@@ -4235,8 +4550,9 @@
               <template #label>
                 <span class="pv-dot" :class="'pv-dot--' + dotClass(c.status)"></span>{{ c.status || '-' }}
                 <span v-if="c.current_game" style="margin-left:8px;color:var(--pv-muted)">{{ c.current_game }}</span>
+                <div v-if="!isActive(c) && c.elapsed_mins != null" style="margin-top:2px;color:var(--pv-muted);font-size:12px">Played {{ fmtHM(c.elapsed_mins) }}</div>
                 <div v-if="isActive(c)" style="margin-top:2px;color:var(--pv-muted);font-size:12px">
-                  {{ c.current_member || c.customer_name || '-' }} · {{ fmtTime(c.start_time_dt || c.start_time) }}<template v-if="isActive(c)"> → {{ (Number(c.duration_mins) > 0 && c.plan_end) ? fmt12h(c.plan_end) : '-' }}</template><template v-if="c.duration_mins"> · {{ c.duration_mins }}m</template><template v-if="c.elapsed_mins != null"> · ⏱ {{ c.elapsed_mins }}m elapsed</template>
+                  {{ c.current_member || c.customer_name || '-' }} · {{ c.start_time ? fmt12h(c.start_time) : fmtTime(c.start_time_dt) }}<template v-if="isActive(c)"> → {{ (Number(c.planned_duration_mins || c.duration_mins) > 0 && c.plan_end) ? fmt12h(c.plan_end) : '∞' }}</template><template v-if="c.elapsed_mins != null"> · Played {{ fmtHM(c.elapsed_mins) }}</template><template v-if="Number(c.ctrl_qty) > 0"> · 🎮 +{{ c.ctrl_qty }} ctrl<template v-if="Number(c.ctrl_amount) > 0"> · {{ fKs(c.ctrl_amount) }} Ks</template></template>
                 </div>
               </template>
               <template #value>
@@ -4460,8 +4776,16 @@
         } else if (st === "active" && hasBooking) {
           actions.push({ name: "🍔 Food Order", value: "food", color: "#ff976a" });
           actions.push({ name: "⏱ Extend Session", value: "extend", color: "#1989fa" });
+          const _oc = Number(c.ctrl_qty || c.extra_ctrls) || 0;
+          actions.push({ name: "🎮 Controller ငှား (+1)" + (_oc > 0 ? " · ငှားထား " + _oc : ""), value: "ctrl_rent", color: "#07c160" });
+          actions.push({ name: "🎮 Controller ပြန်အပ် (−1)", value: "ctrl_return", color: "#ff976a", disabled: _oc <= 0 });
           actions.push({ name: "🔀 Move to console", value: "move", color: "#1989fa" });
           actions.push({ name: "🔁 Swap with session", value: "swap", color: "#1989fa" });
+          actions.push({ name: "⏹ End Session", value: "end", color: "#ee0a24" });
+        } else if (st === "active") {
+          const _oc2 = Number(c.ctrl_qty || c.extra_ctrls) || 0;
+          actions.push({ name: "🎮 Controller ငှား (+1)" + (_oc2 > 0 ? " · ငှားထား " + _oc2 : ""), value: "ctrl_rent", color: "#07c160" });
+          actions.push({ name: "🎮 Controller ပြန်အပ် (−1)", value: "ctrl_return", color: "#ff976a", disabled: _oc2 <= 0 });
           actions.push({ name: "⏹ End Session", value: "end", color: "#ee0a24" });
         }
         if (!actions.length) {
@@ -4488,6 +4812,8 @@
           extendDlg.console_id = c.console_id || c.id;
           extendDlg.extra = 60;
           extendDlg.show = true;
+        } else if (action.value === "ctrl_rent" || action.value === "ctrl_return") {
+          ctrlLedger(c, action.value === "ctrl_rent" ? "rent" : "return");
         } else if (action.value === "food") {
           openSessionFood(c);
         } else if (action.value === "move") {
@@ -4497,6 +4823,23 @@
         } else if (action.value === "end") {
           confirmEnd(c);
         }
+      }
+
+      // 🎮 Controller rental — rent/return straight from the session sheet.
+      function ctrlLedger(c, mode) {
+        const cid = c && (c.console_id || c.id);
+        if (!cid) { showToast("Console မရပါ — refresh လုပ်ပါ", "fail"); return; }
+        PSV.api("/api/consoles/" + encodeURIComponent(cid) + "/controllers/" + mode, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ qty: 1, staff_name: PSV.getStaff().name }),
+        }).then(function (res) {
+          const d = PSV.unwrap(res) || {};
+          haptic("medium");
+          if (mode === "return") showToast("ပြန်အပ် ✓ " + fKs(d.charged || 0) + " Ks", "success");
+          else showToast("ငှားပြီး ✓ ငှားထား " + (d.open_qty || 0) + " လုံး", "success");
+          try { load(); } catch (e) {}
+        }).catch(function (e) { showToast((e && (e.message || e)) + "", "fail"); });
       }
 
       // 🔀 Move / 🔁 Swap (Wave 2 contract). The server enforces overlap guards and
@@ -4618,7 +4961,18 @@
         // (never by name — a walk-in name collision would charge the wrong member card).
         endDlg.member_id = c.booking_member_id || c.member_id || "";
         // actual elapsed mins (live) preferred; fallback planned duration
-        endDlg.mins = (c.elapsed_mins != null && Number(c.elapsed_mins) > 0) ? Math.round(Number(c.elapsed_mins)) : (c.duration_mins || 0);
+        // 🎮 the controller ledger is keyed by the SESSION, so carry it through
+        endDlg.session_id = c.session_id || null;
+        // ⏱️ ACTUAL played minutes (owner 2026-10-25: "bal နှုတ်တာက actual min မဟုတ်ဘဲ
+        // planned min ဖြစ်နေတယ်" — a 26-minute session was billed as the 60-minute
+        // block). Compute from the console's real start time when elapsed is absent.
+        let _m = Number(c.elapsed_mins);
+        if (!(_m > 0) && c.start_time_dt) {
+          const _st = new Date(String(c.start_time_dt).replace(" ", "T") + "+06:30");
+          if (!isNaN(_st.getTime())) _m = Math.max(0, Math.round((Date.now() - _st.getTime()) / 60000));
+        }
+        if (!(_m > 0)) _m = Number(c.duration_mins) || 0;
+        endDlg.mins = Math.round(_m);
         endDlg.show = true;
       }
 
@@ -4631,6 +4985,7 @@
           // 🧾 Open Sales voucher prefilled with session data (mirror bot launch_session_sale)
           PSV.pendingSessionSale = {
             console_id: endDlg.console_id,
+            session_id: endDlg.session_id || null,
             member_name: endDlg.member_name,
             member_id: endDlg.member_id,
             mins: Number(endDlg.mins) || 0,
@@ -4795,7 +5150,7 @@
         } catch (e) { showToast("Start failed: " + e.message, "fail"); }
       }
 
-      return { list, loading, refreshing, dotClass, isActive, fmtTime, fmt12h, load, sheetShow, sheetActions, openActions, onAction, xsess, doMove, doSwap, startShow, startForm, startMemberPicker, startGamePicker, startMemberCols, startGameCols, startMemberPickItems, startGamePickItems, startMemberSel, pickStartMemberVal, pickStartGameVal, nativeMode: NATIVE, startBind, endDlg, extendDlg, noop, submitStart, doEndSession, doExtend, loadStartOptions, pickStartMember, pickStartGame, selectBind, isCheckedIn, bindStatusLabel, startConfirmLabel, startDurPresets, foodShow, foodConsole, foodNote, sessionFoodGroups, foodSel, sQty, sSetQty, foodSaving, saveSessionFood, openSessionFood, fKs };
+      return { list, loading, refreshing, dotClass, isActive, fmtTime, fmt12h, fmtHM, load, sheetShow, sheetActions, openActions, onAction, xsess, doMove, doSwap, startShow, startForm, startMemberPicker, startGamePicker, startMemberCols, startGameCols, startMemberPickItems, startGamePickItems, startMemberSel, pickStartMemberVal, pickStartGameVal, nativeMode: NATIVE, startBind, endDlg, extendDlg, noop, submitStart, doEndSession, doExtend, loadStartOptions, pickStartMember, pickStartGame, selectBind, isCheckedIn, bindStatusLabel, startConfirmLabel, startDurPresets, foodShow, foodConsole, foodNote, sessionFoodGroups, foodSel, sQty, sSetQty, foodSaving, saveSessionFood, openSessionFood, fKs };
     },
   };
 
@@ -4967,6 +5322,9 @@
                   <div class="psv-dim" style="padding:0 16px 6px;font-size:12px">
                     ပစ္စည်း {{ v.item_count }} မျိုး · ဝယ်စုစုပေါင်း {{ fKs(v.total_cost) }} Ks · လက်ကျန်တန်ဖိုး {{ fKs(v.value_remaining) }} Ks
                   </div>
+                  <div class="psv-dim" style="padding:0 16px 6px;font-size:12px">
+                    💳 ပေးချေမှု {{ vcPay(v) }}{{ v.staff_name ? ' · ' + v.staff_name : '' }}
+                  </div>
                   <van-cell v-for="it in v.items" :key="it.batch_id" :title="it.item_name" :label="vcItemLabel(it)">
                     <template #value>
                       <div class="pv-amount">{{ fKs(it.unit_cost) }} Ks</div>
@@ -4974,6 +5332,10 @@
                       <span class="psv-del" role="button" @click.stop="undoLot(it)">🗑</span>
                     </template>
                   </van-cell>
+                  <div class="psv-stockin-total" style="margin:0 16px 6px">
+                    <span>စုစုပေါင်း · {{ v.item_count }} မျိုး</span>
+                    <b class="psv-tabnum">{{ fKs(vcTotal(v)) }} Ks</b>
+                  </div>
                   <div style="padding:4px 16px 10px">
                     <van-button size="small" plain type="danger" icon="delete-o" block @click="undoVoucher(v)">🧾 ဒီ voucher လုံး ဖျက် (undo)</van-button>
                   </div>
@@ -5001,7 +5363,7 @@
       const payPicker = ref(false);
       const rowItemPicker = ref(null);
       const submitting = ref(false);
-      const PAY_METHODS = ["Cash", "MMQR - CB"];
+      const PAY_METHODS = ["Cash", "MMQR-Wave"];
       // Owner 2026-09-28 17:51: Main (ACM) is offered to EVERY role here — the owner wants
       // staff to be able to record stock bought with the owner's money.
       const _stkMethods = PAY_METHODS.concat(["Main (ACM)"]);
@@ -5013,11 +5375,12 @@
       // first, grouped by its category, then any remaining stock-only items, then New Item.
       const foodMenu = ref(null);
       const pickItems = ref([]);
+      const pickDetails = ref([]);
       function loadFoodMenu() {
         if (foodMenu.value) return;
         // all=1: EVERY inventory item (not only the in-stock menu) so out-of-stock items like
         // လျှာမီးတောက် can be picked when stocking in (owner 2026-09-20 16:30).
-        PSV.apiCached("/api/fetch_food_menu?all=1", {}, 300000).then((d) => {
+        PSV.apiCached("/api/fetch_food_menu?all=1&v=20261029d", {}, 30000).then((d) => {
           const m = PSV.unwrap(d) || {};
           foodMenu.value = m;
         }).catch(() => { foodMenu.value = {}; });
@@ -5025,14 +5388,28 @@
       // Existing stock/ingredient items selectable in Stock-In (owner 2026-09-28:
       // Stock-In no longer creates items, so this is the full set of EXISTING items).
       function loadPickItems() {
-        PSV.apiCached("/api/stock/pick-items", {}, 300000).then((d) => {
+        PSV.apiCached("/api/stock/pick-items?v=20261029d", {}, 30000).then((d) => {
           const m = PSV.unwrap(d) || {};
           const arr = Array.isArray(m) ? m : (m.items || []);
           pickItems.value = arr;
+          pickDetails.value = (m && Array.isArray(m.details)) ? m.details : [];
         }).catch(() => { pickItems.value = []; });
       }
       const itemColumns = computed(() => {
         const out = []; const seen = Object.create(null);
+        // 2026-10-30 (Osmo: "ingredient ရွေးလိုက်ရင် buy unit မပြဘူး"): attach
+        // qty + buy unit to EVERY group, not just the pick-items one.
+        const _dmap = Object.create(null);
+        for (const d of (pickDetails.value || [])) {
+          const nm = String((d && d.name) || "").trim();
+          if (nm) _dmap[nm] = d;
+        }
+        const _lbl = (n) => {
+          const d = _dmap[n];
+          const q = d ? Number(d.qty) : 0;
+          if (d && q > 0) return n + " · " + q.toLocaleString("en-US") + " " + String(d.unit || "");
+          return n;
+        };
         const m = foodMenu.value || {};
         const groups = [];
         if (Array.isArray(m)) {
@@ -5050,20 +5427,25 @@
             const n = String(nm || "").trim();
             if (!n || seen[n]) continue;
             seen[n] = 1;
-            out.push({ value: n, label: n, group: "🍜 " + g.cat });
+            out.push({ value: n, label: _lbl(n), group: "🍜 " + g.cat });
           }
         }
         for (const st of stock.value) {
           const n = String(st.item_name || "").trim();
           if (!n || seen[n]) continue;
           seen[n] = 1;
-          out.push({ value: n, label: n, group: "📦 Stock (existing)" });
+          out.push({ value: n, label: _lbl(n), group: "📦 Stock (existing)" });
         }
         for (const nm of pickItems.value) {
           const n = String(nm || "").trim();
           if (!n || seen[n]) continue;
           seen[n] = 1;
-          out.push({ value: n, label: n, group: "🍚 Ingredients / stock" });
+          const _d = _dmap[n];
+          let _lbl = n;
+          if (_d && (Number(_d.qty) || 0) > 0) {
+            _lbl = n + " · " + Number(_d.qty).toLocaleString("en-US") + " " + String(_d.unit || "");
+          }
+          out.push({ value: n, label: _lbl, group: "🍚 Ingredients / stock" });
         }
         return out;
       });
@@ -5077,7 +5459,7 @@
       function addRow() { rows.value.push({ item_name: "", quantity: 0, unit_cost: 0 }); haptic("light"); }
       async function loadStock() {
         loading.value = true;
-        try { const d = PSV.unwrap(await PSV.apiCached("/api/dashboard/inventory")); stock.value = Array.isArray(d) ? d : (d && d.items) || []; }
+        try { const d = PSV.unwrap(await PSV.apiCached("/api/dashboard/inventory?limit=500")); stock.value = Array.isArray(d) ? d : (d && d.items) || []; }
         catch (e) { stock.value = []; }
         finally { loading.value = false; refreshing.value = false; }
       }
@@ -5118,6 +5500,15 @@
       // Lazy: loaded the first time the "📦 Lot လိုက်" tab is opened, then on pull-to-refresh.
       const lots = ref([]);
       const lotGroupsRaw = ref([]);
+      // 2026-11-24 (Osmo): show the voucher TOTAL — sum of every item's line_total,
+      // falling back to the server's total_cost when items carry no value.
+      function vcTotal(v) {
+        const items = (v && v.items) || [];
+        const sum = items.reduce((a, it) => a + (Number(it.line_total != null ? it.line_total
+          : (Number(it.quantity != null ? it.quantity : it.qty_in) || 0) * (Number(it.unit_cost) || 0))) || 0, 0);
+        if (sum > 0) return sum;
+        return Number(v && v.total_cost) || 0;
+      }
       const voucherGroupsRaw = ref([]);
       const lotsLoading = ref(false);
       const lotsRefreshing = ref(false);
@@ -5138,6 +5529,11 @@
         if (l.payment_method) bits.push(l.payment_method);
         if (l.staff_name) bits.push(l.staff_name);
         return bits.join(" · ");
+      };
+      // 2026-11-24 (Osmo): show how the voucher was paid (Cash / MMQR-Wave / Main (ACM) …)
+      const vcPay = (v) => {
+        const pm = String((v && (v.payment_method || v.paymentMethod)) || '').trim();
+        return pm || '—';
       };
       const vcTitle = (v) => (lotDate(v.received_at) || "-") + " · 🧾 " + (v.voucher || "-");
       const vcItemLabel = (it) => {
@@ -5227,7 +5623,7 @@
         }
         try { PSV.invalidate("/api/dashboard/inventory"); await Promise.all([loadStock(), loadLots()]).catch(() => {}); } catch (_e) {}
       }
-      return { tab, stock, loading, refreshing, payPicker, rowItemPicker, rowItemPickerShow, submitting, payColumns, itemColumns, rows, form, addRow, loadStock, pickPay, pickRowItem, submit, validCount, totalCost, undoLot, undoVoucher, fKs, goRecipes, voucherGroups, vcTitle, vcItemLabel, lotsLoading, lotsRefreshing, lotSearch, loadLots, lotTitle, lotLabel, fmtQty };
+      return { tab, stock, loading, refreshing, payPicker, rowItemPicker, rowItemPickerShow, submitting, payColumns, itemColumns, rows, form, addRow, loadStock, pickPay, pickRowItem, submit, validCount, totalCost, undoLot, undoVoucher, fKs, goRecipes, vcTotal, voucherGroups, vcTitle, vcItemLabel, vcPay, lotsLoading, lotsRefreshing, lotSearch, loadLots, lotTitle, lotLabel, fmtQty };
     },
   };
 
@@ -6586,7 +6982,7 @@
     `,
     setup() {
       // Owner 2026-09-28 17:51: expenses paid from the owner's own account
-      const PAY = ["Cash", "MMQR - CB", "Main (ACM)"];
+      const PAY = ["Cash", "MMQR-Wave", "Main (ACM)"];
       const payColumns = PAY.map((p) => ({ text: p, value: p }));
       const CATEGORIES = ["Rent", "Staff Salary", "Electricity", "Water", "Internet", "Maintenance", "Marketing", "Software/License", "Snacks/Drinks", "Transaction Charges", "Others"];
       const _role = String((PSV.getStaff() || {}).role || "").trim().toLowerCase();
@@ -6789,7 +7185,10 @@
             method: "POST", headers: HJSON,
             body: JSON.stringify({ title: title, genre: String(nForm.genre || "").trim(), solo_multi: String(nForm.solo_multi || "").trim(), copies: Number(nForm.copies) || 1 }),
           });
-          PSV.invalidate && PSV.invalidate("/api/fetch_game_library");
+          // 2026-11-20 (Osmo): the library reads /api/fetch_games with a 5 min cache;
+          // invalidating fetch_game_library alone left a new game invisible.
+          ["/api/fetch_games", "/api/fetch_game_library", "/api/fetch_console_games"]
+            .forEach((k) => PSV.invalidate && PSV.invalidate(k));
           showToast("Added ✓ " + title, "success");
           await load();
         } catch (e) { showToast(String((e && e.message) || e), "fail"); }
@@ -7352,7 +7751,7 @@
       async function openPicker() {
         haptic("light"); picker.value = true;
         if (!stock.value.length) {
-          try { const d = PSV.unwrap(await PSV.apiCached("/api/dashboard/inventory")); stock.value = Array.isArray(d) ? d : ((d && d.items) || []); }
+          try { const d = PSV.unwrap(await PSV.apiCached("/api/dashboard/inventory?limit=500")); stock.value = Array.isArray(d) ? d : ((d && d.items) || []); }
           catch (e) { showToast("Load failed: " + e.message, "fail"); }
         }
       }
@@ -7380,15 +7779,25 @@
     components: { PageHeader },
     template: `
       <div class="pv-page">
-        <PageHeader title="Low-stock alerts" back="/more" />
+        <PageHeader title="Stock alerts" back="/more" />
         <van-pull-refresh v-model="refreshing" @refresh="load">
           <van-skeleton title :row="3" v-if="loading" style="margin:12px" />
-          <van-empty v-else-if="!list.length" description="No low-stock items" />
-          <van-cell-group v-else inset style="margin-top:8px">
-            <van-cell v-for="a in list" :key="a.id" :title="a.item_name" :label="'Qty ' + a.quantity + ' / reorder ' + a.reorder_level + ' · short ' + a.shortage">
-              <template #value><van-tag :type="a.status === 'critical' ? 'danger' : 'warning'">{{ a.status }}</van-tag></template>
+          <van-empty v-else-if="!list.length" description="Alert မရှိပါ" />
+          <template v-else>
+          <div class="psv-card" style="margin:10px 14px;padding:12px">
+            <div style="font-size:19px;font-weight:800">{{ list.length }} alert</div>
+            <div style="font-size:12px;color:#666">
+              <b style="color:#c62828">{{ list.filter(a => a.status === \'out\').length }} ကုန်</b>
+              &nbsp;·&nbsp;
+              <b style="color:#b25e09">{{ list.filter(a => a.status === \'low\').length }} နည်း</b>
+            </div>
+          </div>
+          <van-cell-group inset style="margin-top:8px">
+            <van-cell v-for="a in list" :key="a.name + a.kind" :title="(a.kind === 'ingredient' ? '🧺 ' : '🛒 ') + (a.name || a.item_name)" :label="a.kind === 'ingredient' ? ('left ' + a.qty) : ('Qty ' + a.qty + (a.reorder_level > 0 ? ' / reorder ' + a.reorder_level : '') + (a.shortage > 0 ? ' · short ' + a.shortage : ''))">
+              <template #value><van-tag :type="a.status === 'out' ? 'danger' : 'warning'">{{ a.status === 'out' ? 'ကုန်' : 'နည်း' }}</van-tag></template>
             </van-cell>
           </van-cell-group>
+          </template>
         </van-pull-refresh>
       </div>
     `,
@@ -7396,7 +7805,7 @@
       const list = ref([]); const loading = ref(true); const refreshing = ref(false);
       async function load() {
         loading.value = true;
-        try { const d = PSV.unwrap(await PSV.apiCached("/api/dashboard/inventory/alerts")); list.value = Array.isArray(d) ? d : ((d && d.items) || []); }
+        try { const d = PSV.unwrap(await PSV.apiCached("/api/alerts/stock", {}, 5000)); list.value = Array.isArray(d) ? d : ((d && d.items) || []); }
         catch (e) { showToast("Load failed: " + e.message, "fail"); list.value = []; }
         finally { loading.value = false; refreshing.value = false; }
       }
@@ -8444,8 +8853,7 @@
     template: `
       <div class="pv-login">
         <div class="pv-login__hero">
-          <img class="pv-login__brandlogo" src="psvibe-logo-ui.png" alt="PS VIBE" style="height:46px;display:block;margin:0 auto" />
-          <div class="pv-login__tag">Play The Game. Share The VIBE!</div>
+          <img class="pv-login__brandlogo" src="psvibe-logo-ui.png?v=blue2" alt="PS VIBE" style="height:46px;display:block;margin:0 auto" />
         </div>
         <div class="pv-login__card">
           <div class="pv-login__title">Staff Sign In</div>
@@ -8467,9 +8875,11 @@
       </div>
     `,
     setup(_, { emit }) {
-      const username = ref("");
-      const password = ref("");
-      const remember = ref(true);
+      let _savedCred = null;
+      try { _savedCred = JSON.parse(localStorage.getItem("pv_staff_remember") || "null"); } catch (_e) { _savedCred = null; }
+      const username = ref(_savedCred && _savedCred.u ? _savedCred.u : "");
+      const password = ref(_savedCred && _savedCred.p ? _savedCred.p : "");
+      const remember = ref(_savedCred ? !!_savedCred.r : true);
       const busy = ref(false);
       const errorMsg = ref("");
       async function onSubmit() {
@@ -8479,6 +8889,13 @@
         haptic("medium");
         try {
           await PSV.login(username.value.trim(), password.value, remember.value);
+          try {
+            if (remember.value) {
+              localStorage.setItem("pv_staff_remember", JSON.stringify({ u: username.value.trim(), p: password.value, r: true }));
+            } else {
+              localStorage.removeItem("pv_staff_remember");
+            }
+          } catch (_e) {}
           showToast("Welcome " + (PSV.getStaff().name || "") + " ✓", "success");
           emit("logged-in");
         } catch (e) {
@@ -8496,7 +8913,7 @@
   //  Styling lives in native-theme.css under html.psv-native.
   //  All API paths reuse the existing endpoints — UI only.
   // ══════════════════════════════════════════════════════
-  const DEPOSIT_METHODS = ["Cash", "MMQR - CB"];
+  const DEPOSIT_METHODS = ["Cash", "MMQR-Wave"];
 
   // ── VIEW: Deposit (app mode top-up) ─────────────────────
   const Deposit = {
@@ -9479,3 +9896,29 @@
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);
   else boot();
 })();
+
+
+// ── Client error telemetry (2026-10-30) ────────────────────────────────────
+(function () {
+  function report(kind, msg, stack) {
+    try {
+      fetch("/api/app-error", {
+        method: "POST", keepalive: true,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          app: "staff", version: (window.PSV_APP_VERSION || ""),
+          screen: location.hash || "", kind: kind,
+          message: String(msg || "").slice(0, 500),
+          stack: String(stack || "").slice(0, 4000),
+          ua: navigator.userAgent,
+        }),
+      });
+    } catch (_e) {}
+  }
+  window.addEventListener("error", function (e) { report("error", e.message, e.error && e.error.stack); });
+  window.addEventListener("unhandledrejection", function (e) {
+    report("promise", (e.reason && e.reason.message) || e.reason, e.reason && e.reason.stack);
+  });
+})();
+
+console.log("[psv] timeline-fit-20261109 loaded");

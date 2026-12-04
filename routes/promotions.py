@@ -135,11 +135,21 @@ async def api_promotions_calc(req: dict, auth=Depends(verify_api_key)):
                     # duration, so a 75-min session was priced as 180 min
                     # (billable 120 → 24,000 Ks instead of 15,000). actual_duration_mins
                     # is now only a last-resort fallback when no minutes are supplied.
-                    _T = int(_sess.get("played_mins") or 0)   # actual play (end-start)
-                    if _T <= 0:
-                        _T = int(float(_req.get("mins") or 0) or 0)
+                    # 2026-11-09 (Osmo): the BILLED minutes win. On an ACTIVE
+                    # session played_mins is only the elapsed time, so a 181-minute
+                    # checkout was priced as ~40 minutes — the 2+1 tier never
+                    # reached 120 min (free stayed 0, "promotion မနှုတ်") and the
+                    # game amount was silently re-derived from those 40 minutes.
+                    _req_mins = int(float(_req.get("mins") or 0) or 0)
+                    _T = _req_mins if _req_mins > 0 else int(_sess.get("played_mins") or 0)
                     if _T <= 0:
                         _T = int(_sess.get("actual_duration_mins") or 0)
+                    try:
+                        _adj = int(float(_req.get("mins_adjust") or 0) or 0)
+                    except (TypeError, ValueError):
+                        _adj = 0
+                    if _adj and _T > 0:
+                        _T = max(0, _T + max(-10, min(10, _adj)))
                     _d2p = _compute_d2p(_sess.get("actual_start"), _T, _pro)
                     if _d2p:
                         # 🪙 2026-10-16 (Osmo): the PREVIEW must price a 2+1 exactly like

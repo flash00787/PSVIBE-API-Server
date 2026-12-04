@@ -111,7 +111,7 @@ def _anim(text: str) -> str:
     return "".join(out)
 
 
-def _send_telegram_customer(chat_id: str, message: str):
+def _do_send_telegram_customer(chat_id: str, message: str):
     """Send Telegram message to a customer via the Customer Bot token."""
     _log = logging.getLogger("psvibe_api")
     if not chat_id:
@@ -131,11 +131,23 @@ def _send_telegram_customer(chat_id: str, message: str):
             "parse_mode": "HTML",
         }).encode()
         req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
-        resp = urllib.request.urlopen(req)
+        # timeout is mandatory here: without it a slow Telegram call blocked the
+        # whole asyncio loop and every staff-app request hung (2026-11-24).
+        resp = urllib.request.urlopen(req, timeout=10)
         body = resp.read()
         _log.info("[NOTIFY] Sent to %s: %s", chat_id, body.decode()[:200])
     except Exception as e:
         _log.warning("[NOTIFY] Failed to %s: %s", chat_id, e)
+
+
+def _send_telegram_customer(chat_id: str, message: str):
+    """Fire-and-forget wrapper: never block the event loop on Telegram I/O."""
+    try:
+        _threading_notify.Thread(
+            target=_do_send_telegram_customer, args=(chat_id, message), daemon=True,
+        ).start()
+    except Exception as _e:
+        logging.getLogger("psvibe_api").warning("[NOTIFY] spawn failed: %s", _e)
 
 
 # Owner 2026-10-02: the Booking Cancel & Refund terms image is sent to the
@@ -168,7 +180,7 @@ def _terms_image_local_path() -> str:
         return ""
 
 
-def _send_telegram_customer_photo(chat_id: str, photo: str, caption: str = ""):
+def _do_send_telegram_customer_photo(chat_id: str, photo: str, caption: str = ""):
     """Send the terms image to a customer via the Customer Bot.
 
     Uploads the LOCAL file (multipart) when available — Telegram caches an image
@@ -214,9 +226,19 @@ def _send_telegram_customer_photo(chat_id: str, photo: str, caption: str = ""):
         req = urllib.request.Request(f"{api}/sendPhoto", data=data,
                                      headers={"Content-Type": "application/json"})
         _log.info("[NOTIFY-PHOTO] url -> %s: %s", chat_id,
-                  urllib.request.urlopen(req).read().decode()[:160])
+                  urllib.request.urlopen(req, timeout=15).read().decode()[:160])
     except Exception as e:
         _log.warning("[NOTIFY-PHOTO] Failed to %s: %s", chat_id, e)
+
+
+def _send_telegram_customer_photo(chat_id: str, photo: str, caption: str = ""):
+    """Fire-and-forget wrapper for the terms-image send (never blocks the loop)."""
+    try:
+        _threading_notify.Thread(
+            target=_do_send_telegram_customer_photo, args=(chat_id, photo, caption), daemon=True,
+        ).start()
+    except Exception as _e:
+        logging.getLogger("psvibe_api").warning("[NOTIFY-PHOTO] spawn failed: %s", _e)
 
 
 def _log_booking_event(booking_id, event_type, field=None, old_value=None, new_value=None,
@@ -330,9 +352,10 @@ def _notify_no_show_cancel(bk_id: int, row: dict):
         f"🕹️ {console}  🎮 {game}\n"
         f"━━━━━━━━━━━━━━━━━━━\n\n"
         f"📲 နောက်ထပ် Booking အသစ် တင်ပေးပါ။\n"
-        f"ဆက်သွယ်ရန် @psvibeofficial"
+        f"📞 ဆက်သွယ်ရန် @psvibeofficial"
     )
-    _send_telegram_customer(tg_chat_id, msg)
+    # 2026-11-21 (Osmo): same animated-emoji treatment as the manual cancel notice.
+    _send_telegram_customer(tg_chat_id, _anim(msg))
 
 
 def _notify_booking_rescheduled(bk_id, booking, new_console, new_date, new_time, new_dur, staff, reason):
@@ -613,7 +636,7 @@ async def api_booking_checkin(req: dict, request: Request, auth=Depends(verify_a
                 # leaving phantom forfeit injects for redeemed deposits)
                 _dep_amt = int(_dep_check.get('deposit_amount', 0) or 0)
                 _dep_meth = (_dep_check.get('deposit_method', '') or 'kpay').lower()
-                _meth_label = {"kpay": "KPay", "wavepay": "WavePay", "aya_pay": "AYA Pay", "mmqr_cb": "MMQR - CB"}.get(_dep_meth, "KPay")
+                _meth_label = {"kpay": "KPay", "wavepay": "WavePay", "aya_pay": "AYA Pay", "mmqr_cb": "MMQR - CB", "mmqr_wave": "MMQR-Wave"}.get(_dep_meth, "KPay")
                 if _dep_amt > 0:
                     insert_cash_movement_if_absent(
                         "eject", _meth_label, _dep_amt,
@@ -742,6 +765,17 @@ async def api_bookings_create(req: dict, auth=Depends(verify_api_key), _rl=Depen
     Detect by checking if 'customerName' (bot) or 'customer_name' (web dashboard) is present.
     """
     try:
+        # 🚫 2026-11-09 (owner): a console switched OFF / blocked / outside its
+        # schedule must not accept NEW bookings — the Telegram bot posts here too.
+        _cid_pre = str(req.get("console_id") or req.get("consoleId") or "").strip()
+        if _cid_pre:
+            try:
+                from routes.console_availability_routes import is_available as _avail_ok
+                _allowed, _why = _avail_ok(_cid_pre)
+                if not _allowed:
+                    return JSONResponse(content={"success": False, "error": _why}, status_code=409)
+            except Exception as _av_e:
+                logger.warning("bookings create availability check skipped: %s", _av_e)
         customer_name_bot = req.get("customerName", "").strip()
         customer_name_web = req.get("customer_name", "").strip()
 
@@ -763,8 +797,8 @@ async def api_bookings_create(req: dict, auth=Depends(verify_api_key), _rl=Depen
             add_deposit = req.get("add_deposit", False)
             deposit_amount = int(req.get("deposit_amount", 0) or 0)
             deposit_method = (req.get("deposit_method") or "").strip().lower()
-            if deposit_method == "mmqr":
-                deposit_method = "mmqr_cb"
+            if deposit_method in ("mmqr", "mmqr-wave", "mmqr - wave", "mmqr_wave"):
+                deposit_method = "mmqr_wave"
 
             # ── Validation ──
             if not console_id:
@@ -782,8 +816,8 @@ async def api_bookings_create(req: dict, auth=Depends(verify_api_key), _rl=Depen
             if add_deposit:
                 if deposit_amount <= 0:
                     return error_response(message="Deposit amount must be greater than 0")
-                if deposit_method not in ("kpay", "wavepay", "aya_pay", "mmqr_cb"):
-                    return error_response(message="Invalid deposit_method. Must be kpay, wavepay, aya_pay, or mmqr_cb")
+                if deposit_method not in ("kpay", "wavepay", "aya_pay", "mmqr_cb", "mmqr_wave"):
+                    return error_response(message="Invalid deposit_method. Must be kpay, wavepay, aya_pay, mmqr_cb or mmqr_wave")
 
             # ── Parse date/time ──
             from datetime import datetime as _dt, timedelta as _td
@@ -970,9 +1004,28 @@ async def api_bookings_create(req: dict, auth=Depends(verify_api_key), _rl=Depen
                     conn.close()
                     return JSONResponse(content={"success": False, "message": f"\u23f0 Console {console_id} \u101e\u100a\u103a {_parsed_date} {time_slot} \u1010\u103d\u1004\u103a \u1000\u103c\u102d\u102f\u1010\u1004\u103a\u1005\u102c\u101b\u1004\u103a\u1038\u101b\u103e\u102d\u1015\u103c\u102e\u1038\u1016\u103c\u1005\u103a\u1015\u102b\u101e\u100a\u103a"}, status_code=409)
 
+                # 2026-11-21 (Osmo): a period-blocked console (console_blocks) must
+                # never be auto-assigned to an "Any console" booking.
+                _blocked_ids = set()
+                try:
+                    _chk_ids = [console_id] if console_id else list(_cids)
+                    if _chk_ids:
+                        _ph_blk = ",".join(["%s"] * len(_chk_ids))
+                        cur.execute(
+                            f"SELECT DISTINCT console_id FROM console_blocks WHERE console_id IN ({_ph_blk}) "
+                            "AND start_at < %s AND end_at > %s",
+                            tuple(_chk_ids) + (end_dt, start_dt))
+                        _blocked_ids = {r["console_id"] for r in cur.fetchall()}
+                except Exception as _blk_e:
+                    logger.warning("booking block check skipped: %s", _blk_e)
+                if console_id and console_id in _blocked_ids:
+                    conn.rollback()
+                    conn.close()
+                    return JSONResponse(content={"success": False, "message": f"⛔ Console {console_id} ကို {_parsed_date} {time_slot} မှာ ပိတ်ထားပါတယ်"}, status_code=409)
+
                 # Auto-assign: pick first available console from matching type
                 if not console_id:
-                    _available = [cid for cid in _cids if cid not in _conflict_ids]
+                    _available = [cid for cid in _cids if cid not in _conflict_ids and cid not in _blocked_ids]
                     if _available:
                         console_id = _available[0]
                     else:
@@ -1177,9 +1230,50 @@ async def api_update_booking_status(booking_id: int, req: dict, request: Request
             # 🐛 Fix Jun 25: Use requested console_id for overlap check, not existing one
             if status == "confirmed":
                 _bk = _mysql_query_one(
-                    "SELECT console_id, planned_start AS start_time, planned_end AS end_time FROM console_bookings WHERE id=%s",
+                    "SELECT console_id, planned_start AS start_time, planned_end AS end_time, "
+                    "       planned_duration_mins FROM console_bookings WHERE id=%s",
                     (booking_id,)
                 )
+                # 2026-11-21 (Osmo): APPROVE WITH EDIT - staff can fix console/date/time
+                # while approving a pending booking (form is prefilled by the app).
+                _ed_date = str(req.get("date") or req.get("booking_date") or "").strip()[:10]
+                _ed_time = str(req.get("time_slot") or req.get("timeSlot") or "").strip()
+                _ed_dur = req.get("duration_mins", req.get("durationMins"))
+                _ed_cid = str(req.get("consoleId") or req.get("console_id") or "").strip()
+                if _bk and _ed_date and _ed_time and len(_ed_time) >= 4:
+                    try:
+                        _parts = _ed_time.split(":")
+                        _h, _m = int(_parts[0]), int(_parts[1])
+                        _start = datetime.strptime(f"{_ed_date} {_h:02d}:{_m:02d}", "%Y-%m-%d %H:%M")
+                        _dur = int(_ed_dur) if _ed_dur else int(_bk.get("planned_duration_mins") or 60)
+                        _end = _start + timedelta(minutes=_dur)
+                    except Exception:
+                        _app_conn.rollback()
+                        _app_conn.close()
+                        return error_response(message="Invalid date / time / duration")
+                    _new_cid = _ed_cid or _bk.get("console_id", "")
+                    try:
+                        _blk = _mysql_query_one(
+                            "SELECT id FROM console_blocks WHERE console_id=%s "
+                            "AND start_at < %s AND end_at > %s LIMIT 1",
+                            (_new_cid, _end, _start))
+                    except Exception:
+                        _blk = None
+                    if _blk:
+                        _app_conn.rollback()
+                        _app_conn.close()
+                        return JSONResponse(content={"success": False, "message": f"⛔ Console {_new_cid} ကို {_ed_date} {_ed_time} မှာ Maintenance ပိတ်ထားပါတယ်"}, status_code=409)
+                    _app_cur.execute(
+                        "UPDATE console_bookings SET console_id=%s, planned_start=%s, planned_end=%s, "
+                        "booking_date=%s, planned_duration_mins=%s WHERE id=%s",
+                        (_new_cid, _start, _end, _ed_date, _dur, booking_id))
+                    _app_cur.execute(
+                        "UPDATE console_sessions SET console_id=%s WHERE booking_id=%s AND status IN ('active','checked_in')",
+                        (_new_cid, booking_id))
+                    _bk = _mysql_query_one(
+                        "SELECT console_id, planned_start AS start_time, planned_end AS end_time, "
+                        "       planned_duration_mins FROM console_bookings WHERE id=%s",
+                        (booking_id,))
                 if _bk and _bk.get("start_time") and _bk.get("end_time"):
                     _check_cid = req.get("consoleId") or _bk.get("console_id", "")
                     if _check_cid:
@@ -1247,11 +1341,45 @@ async def api_update_booking_status(booking_id: int, req: dict, request: Request
                     _app_cur.execute("UPDATE console_status SET status='Free', current_member=NULL, current_game=NULL, start_time=NULL WHERE console_id=%s", (_console_id,))
             _app_conn.commit()
 
+            # 2026-11-24 (Osmo): approving a booking now also VERIFIES a 'paid' deposit.
+            # Before this, approve only touched status/staff_name/notes, so the deposit
+            # never became 'verified', no cash_movements inject was written, and the
+            # money silently stayed out of the account (BK#5289/#5290).
+            if status == "confirmed":
+                try:
+                    _dp = _mysql_query_one(
+                        "SELECT deposit_status, deposit_amount, deposit_method FROM console_bookings WHERE id=%s",
+                        (booking_id,)) or {}
+                    _dp_st = str(_dp.get("deposit_status") or "").lower()
+                    _dp_amt = int(float(_dp.get("deposit_amount") or 0))
+                    _dp_meth = str(_dp.get("deposit_method") or "").lower()
+                    if _dp_st == "paid" and _dp_amt > 0:
+                        _dp_label = {"kpay": "KPay", "wavepay": "WavePay", "aya_pay": "AYA Pay",
+                                     "mmqr_cb": "MMQR - CB", "mmqr_wave": "MMQR-Wave"}.get(_dp_meth, _dp_meth)
+                        _dp_note = f"Deposit #{booking_id} via {_dp_label}"
+                        _dp_dupe = _mysql_query_one(
+                            "SELECT id FROM cash_movements WHERE movement_type='inject' AND note=%s LIMIT 1",
+                            (_dp_note,))
+                        if not _dp_dupe:
+                            _mysql_exec(
+                                "UPDATE console_bookings SET deposit_status='verified', deposit_verified_by=%s, "
+                                "deposit_verified_at=%s WHERE id=%s AND deposit_status='paid'",
+                                (_actor or "system", now_mmt().strftime('%Y-%m-%d %H:%M:%S'), booking_id))
+                            _mysql_exec(
+                                "INSERT INTO cash_movements (movement_type, account, amount, note, staff_name, category, created_at) "
+                                "VALUES (%s, %s, %s, %s, %s, %s, NOW())",
+                                ("inject", _dp_label, _dp_amt, _dp_note, _actor or "system", "deposit"))
+                            logger.info(f"BK#{booking_id}: deposit auto-verified on approve ({_dp_amt} Ks via {_dp_label})")
+                        else:
+                            logger.info(f"BK#{booking_id}: deposit inject already exists ({_dp_note})")
+                except Exception as _dpe:
+                    logger.warning(f"BK#{booking_id}: deposit auto-verify on approve failed: {_dpe}")
+
             # Verified deposit cancelled -> forfeit as revenue (Boss policy 2026-07-31)
             if status == "cancelled" and _dep_status == "verified":
                 _dep_amt = int(_dep_bk.get('deposit_amount') or 0)
                 _dep_meth = (_dep_bk.get('deposit_method') or 'kpay').lower()
-                _meth_label = {"kpay": "KPay", "wavepay": "WavePay", "aya_pay": "AYA Pay", "mmqr_cb": "MMQR - CB"}.get(_dep_meth, "KPay")
+                _meth_label = {"kpay": "KPay", "wavepay": "WavePay", "aya_pay": "AYA Pay", "mmqr_cb": "MMQR - CB", "mmqr_wave": "MMQR-Wave"}.get(_dep_meth, "KPay")
                 if _dep_amt > 0:
                     try:
                         insert_cash_movement_if_absent(
@@ -1276,7 +1404,7 @@ async def api_update_booking_status(booking_id: int, req: dict, request: Request
                     # Reverse forfeit cash_movement — insert eject entry (🐛 2026-07-28)
                     _dep_amt = int(_dep_row.get('deposit_amount', 0) or 0)
                     _dep_meth = (_dep_row.get('deposit_method', '') or 'kpay').lower()
-                    _meth_label = {"kpay": "KPay", "wavepay": "WavePay", "aya_pay": "AYA Pay", "mmqr_cb": "MMQR - CB"}.get(_dep_meth, "KPay")
+                    _meth_label = {"kpay": "KPay", "wavepay": "WavePay", "aya_pay": "AYA Pay", "mmqr_cb": "MMQR - CB", "mmqr_wave": "MMQR-Wave"}.get(_dep_meth, "KPay")
                     if _dep_amt > 0:
                         insert_cash_movement_if_absent(
                             "eject", _meth_label, _dep_amt,
@@ -2231,7 +2359,7 @@ def _auto_settle_deposit(cur, booking_id: int, row: dict, now_dt) -> dict:
     သူ့ဘာသာသူ sale voucher ထဲ settle လုပ်ရမှာ").
     """
     label_map = {"kpay": "KPay", "wavepay": "WavePay", "cash": "Cash",
-                 "aya_pay": "AYA Pay", "mmqr_cb": "MMQR - CB", "mmqr": "MMQR - CB"}
+                 "aya_pay": "AYA Pay", "mmqr_cb": "MMQR - CB", "mmqr": "MMQR-Wave"}
     dep = int(row.get("deposit_amount") or 0)
     method = (row.get("deposit_method") or "cash").lower()
     label = label_map.get(method, "Cash")
@@ -2672,11 +2800,20 @@ async def api_booking_cancel(req: dict, request: Request, auth=Depends(verify_ap
                 _console = booking.get("console_id") or "\u2014"
                 _game = booking.get("game_name") or "\u2014"
                 _duration = booking.get("duration_mins") or ""
-                _cust_msg = "\u274c <b>Booking #" + str(booking_id) + " Cancelled</b>\n\n"
-                _cust_msg += "\U0001F4C5 " + _bk_date + "  \U0001F550 " + _bk_time + "\n"
-                _cust_msg += "\U0001F3AE " + _console + "  \u23F1\ufe0f " + str(_duration) + " mins\n"
-                _cust_msg += "\U0001F579\ufe0f " + _game + "\n\n"
-                _cust_msg += "\u1006\u1000\u103a\u101e\u1000\u1039\u101c\u102c\u101b\u103e\u1014\u1039: @psvibeofficial"
+                # 2026-11-21 (Osmo): animated emojis (only IDs that exist in
+                # _ANIM_EMOJI_ID), the cancel reason, and a correct Burmese
+                # "ဆက်သွယ်ရန်" line (the old one was garbled).
+                _cust_reason = (_cancel_reason or "").strip()
+                _cust_reason = (_cust_reason.replace("&", "&amp;")
+                                .replace("<", "&lt;").replace(">", "&gt;"))
+                _cust_msg = "\U0001F6AB <b>Booking #" + str(booking_id) + " — Cancelled</b>\n\n"
+                _cust_msg += "\U0001F4C5 " + _bk_date + "  \u23f0 " + _bk_time + "\n"
+                _cust_msg += "\U0001F3AE " + _console + "  \u23f1\ufe0f " + str(_duration) + " mins\n"
+                _cust_msg += "\U0001F4CC " + _game + "\n\n"
+                if _cust_reason:
+                    _cust_msg += "\U0001F4CC <b>အကြောင်းပြချက်:</b> " + _cust_reason + "\n\n"
+                _cust_msg += "\U0001F4DE ဆက်သွယ်ရန် @psvibeofficial"
+                _cust_msg = _anim(_cust_msg)
                 try:
                     _tel_payload = json.dumps({
                         "chat_id": telegram_chat_id,
@@ -2696,7 +2833,7 @@ async def api_booking_cancel(req: dict, request: Request, auth=Depends(verify_ap
         # Boss policy 2026-07-31: ONLY verified deposits forfeit as revenue;
         # unverified ('paid') voids to 'none' (NOT revenue, no cash movement)
         if _pre_deposit_status == 'verified' and _pre_deposit_amount > 0:
-            _method_label = {"kpay": "KPay", "wavepay": "WavePay", "aya_pay": "AYA Pay", "mmqr_cb": "MMQR - CB"}.get(_pre_deposit_method, "KPay")
+            _method_label = {"kpay": "KPay", "wavepay": "WavePay", "aya_pay": "AYA Pay", "mmqr_cb": "MMQR - CB", "mmqr_wave": "MMQR-Wave"}.get(_pre_deposit_method, "KPay")
             try:
                 insert_cash_movement_if_absent(
                     "inject", _method_label, _pre_deposit_amount,
@@ -2820,9 +2957,10 @@ def _parse_pm_and_inject(total_amount: float, payment_method: str, note: str, st
             "acm acc": "Main (ACM)",
             "acm_acc": "Main (ACM)",
             "mmqr_cb": "MMQR - CB",
-            "mmqr cb": "MMQR - CB",
+            "mmqr_wave": "MMQR-Wave",
+            "mmqr wave": "MMQR-Wave",
             "mmqr - cb": "MMQR - CB",
-            "mmqr": "MMQR - CB",
+            "mmqr": "MMQR-Wave",
         }
         account = acct_map.get(method.strip().lower().replace("  ", " "), method)
         if val > 0:
@@ -3444,9 +3582,15 @@ async def api_booking_refund(booking_id: int, auth=Depends(verify_api_key), requ
                     start_dt = _refund_dt.fromisoformat(start_time)
                 else:
                     start_dt = start_time
+                # 2026-11-21 (Osmo): DB values are naive MMT while now_mmt() is
+                # tz-aware - the comparison raised and the 1-hour guard was
+                # silently skipped (BK#5119 refunded 24 min AFTER its start).
+                if start_dt.tzinfo is not None:
+                    start_dt = start_dt.astimezone(now_mmt_dt.tzinfo).replace(tzinfo=None)
+                _now_cmp = now_mmt_dt.replace(tzinfo=None) if now_mmt_dt.tzinfo is not None else now_mmt_dt
                 # Check if at least 1 hour remains before start
                 _1hr_before = start_dt - _refund_td(hours=1)
-                if now_mmt_dt >= _1hr_before:
+                if _now_cmp >= _1hr_before:
                     return error_response(
                         message=f"Too late to refund — booking at {start_dt.strftime('%H:%M')}, "
                                 f"refunds allowed at least 1hr before (before {_1hr_before.strftime('%H:%M')})"
@@ -3467,7 +3611,7 @@ async def api_booking_refund(booking_id: int, auth=Depends(verify_api_key), requ
         # Determine refund payment method for cash_movements (default = deposit method)
         deposit_method = booking.get("deposit_method", "kpay") or "kpay"
         refund_method = ((body or {}).get("refund_method") or deposit_method).strip().lower()
-        _method_map = {"kpay": "KPay", "wavepay": "WavePay", "aya_pay": "AYA Pay", "cash": "Cash", "mmqr_cb": "MMQR - CB"}
+        _method_map = {"kpay": "KPay", "wavepay": "WavePay", "aya_pay": "AYA Pay", "cash": "Cash", "mmqr_cb": "MMQR - CB", "mmqr_wave": "MMQR-Wave"}
         method_label = _method_map.get(refund_method, _method_map.get(deposit_method, deposit_method))
 
         # Update booking: deposit_status = 'refunded', add note
@@ -3875,7 +4019,7 @@ async def api_auto_cancel_no_show(auth=Depends(verify_api_key)):
                     try:
                         _dep_amt = int(_pre.get('deposit_amount', 0) or 0)
                         _dep_meth = (_pre.get('deposit_method', '') or 'kpay').lower()
-                        _meth_label = {"kpay": "KPay", "wavepay": "WavePay", "aya_pay": "AYA Pay", "mmqr_cb": "MMQR - CB"}.get(_dep_meth, "KPay")
+                        _meth_label = {"kpay": "KPay", "wavepay": "WavePay", "aya_pay": "AYA Pay", "mmqr_cb": "MMQR - CB", "mmqr_wave": "MMQR-Wave"}.get(_dep_meth, "KPay")
                         if _dep_amt > 0:
                             insert_cash_movement_if_absent(
                                 "inject", _meth_label, _dep_amt,
@@ -4089,14 +4233,14 @@ async def api_deposit_submit(booking_id: int, req: dict, auth=Depends(verify_api
     try:
         deposit_method = req.get("deposit_method", "")
         if deposit_method == "mmqr":
-            deposit_method = "mmqr_cb"
+            deposit_method = "mmqr_wave"
         deposit_ref = req.get("deposit_ref", "")
         deposit_ref_type = req.get("deposit_ref_type", "text")
         deposit_amount = req.get("deposit_amount", 0)
         
         # Validate
-        if deposit_method not in ("kpay", "wavepay", "aya_pay", "mmqr_cb"):
-            return error_response(message="Invalid deposit_method. Must be kpay, wavepay, aya_pay, or mmqr_cb")
+        if deposit_method not in ("kpay", "wavepay", "aya_pay", "mmqr_cb", "mmqr_wave"):
+            return error_response(message="Invalid deposit_method. Must be kpay, wavepay, aya_pay, mmqr_cb or mmqr_wave")
         if not deposit_ref:
             return error_response(message="deposit_ref is required")
         if deposit_ref_type not in ("text", "image", "both"):
@@ -4186,7 +4330,7 @@ async def api_deposit_submit(booking_id: int, req: dict, auth=Depends(verify_api
                     bk_time = str(s)[:5] if s else ""
             deposit_amt = int(deposit_amount or 0)
             member = row.get("member_id", "") or "Customer"
-            method_label = {"kpay": "KPay", "wavepay": "WavePay", "aya_pay": "AYA Pay", "mmqr_cb": "MMQR - CB"}.get(deposit_method, deposit_method)
+            method_label = {"kpay": "KPay", "wavepay": "WavePay", "aya_pay": "AYA Pay", "mmqr_cb": "MMQR - CB", "mmqr_wave": "MMQR-Wave"}.get(deposit_method, deposit_method)
             msg = (
                 f"\U0001f4b3 <b>Deposit Submitted — BK#{booking_id}</b>\n\n"
                 f"\U0001f464 {member}\n"
@@ -4307,7 +4451,7 @@ async def api_deposit_verify(booking_id: int, req: dict, request: Request, auth=
         )
         
         # Create cash_movements inject entry
-        method_label = {"kpay": "KPay", "wavepay": "WavePay", "aya_pay": "AYA Pay", "mmqr_cb": "MMQR - CB"}.get(deposit_method, deposit_method)
+        method_label = {"kpay": "KPay", "wavepay": "WavePay", "aya_pay": "AYA Pay", "mmqr_cb": "MMQR - CB", "mmqr_wave": "MMQR-Wave"}.get(deposit_method, deposit_method)
         note = f"Deposit #{booking_id} via {method_label}"
         _mysql_exec(
             "INSERT INTO cash_movements (movement_type, account, amount, note, staff_name, category, created_at) "
@@ -4488,7 +4632,7 @@ async def api_deposit_settle(booking_id: int, req: dict, auth=Depends(verify_api
         deposit_method = row.get("deposit_method", "kpay") or "kpay"
         
         # Build payment_method string for sales_daily
-        method_label_map = {"kpay": "KPay", "wavepay": "WavePay", "cash": "Cash", "aya_pay": "AYA Pay", "mmqr_cb": "MMQR - CB", "mmqr": "MMQR - CB"}
+        method_label_map = {"kpay": "KPay", "wavepay": "WavePay", "cash": "Cash", "aya_pay": "AYA Pay", "mmqr_cb": "MMQR - CB", "mmqr": "MMQR-Wave"}
         deposit_label = method_label_map.get(deposit_method, "KPay")
         
         # Format: "KWPay:7500(DepositRedeemed)|Cash:2500"
@@ -4593,7 +4737,7 @@ async def api_deposit_settle(booking_id: int, req: dict, auth=Depends(verify_api
 
 
 _DEP_LABELS = {"kpay": "KPay", "wavepay": "WavePay", "cash": "Cash", "aya_pay": "AYA Pay",
-               "mmqr_cb": "MMQR - CB", "mmqr": "MMQR - CB"}
+               "mmqr_cb": "MMQR - CB", "mmqr": "MMQR-Wave"}
 
 
 @router.patch("/bookings/{booking_id}/deposit/refund", response_model=GenericResponse, tags=["Deposits"],

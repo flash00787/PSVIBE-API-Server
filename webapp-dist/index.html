@@ -4,11 +4,12 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <title>PS VIBE — Mini App</title>
-  <meta name="theme-color" content="#0b1220" />
-  <meta name="psv-build" content="w69depdraft" />
+  <meta name="theme-color" content="#f6f4ee" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="psv-build" content="w87tablet" />
   <!-- Vendor: Vant 4 (local, no runtime CDN) -->
   <link rel="stylesheet" href="vendor/vant.css" />
-  <link rel="stylesheet" href="style.css?v=w59hhvoucher" />
+  <link rel="stylesheet" href="style.css?v=65f03c4" />
   <!-- Telegram WebApp SDK -->
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <!-- Standalone "native app" theme — active ONLY when not inside Telegram.
@@ -21,7 +22,11 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="native-theme.css?v=w59hhvoucher" />
+  <link rel="stylesheet" href="native-theme.css?v=202611070910" />
+  <!-- PREMIUM LIGHT (owner 2026-10-24) — must stay LAST so it wins over native-theme.css -->
+  <link rel="stylesheet" href="premium-light.css?v=202611070910" />
+  <!-- Duo/foldable responsive layer (Osmo 2026-10-30) — must stay LAST so it wins over theme layers -->
+  <link rel="stylesheet" href="duo.css?v=65f03c4" />
 </head>
 <body>
   <div id="app" v-cloak>
@@ -54,6 +59,8 @@
   <script src="vendor/vue.global.prod.js"></script>
   <script src="vendor/vant.min.js"></script>
   <script src="api.js?v=w59hhvoucher"></script>
-  <script src="app.js?v=mainacm20261020b"></script>
+  <script src="app.js?v=202612041315"></script>
+  <script src="duo.js?v=duo20261031b"></script>
+  <script src="push-register.js?v=push20261025b"></script>
 </body>
 </html>

@@ -47,10 +47,10 @@ router = APIRouter(prefix="/api/accounts", tags=["accounts"])
 # ACTIVE operational accounts every staff member may select/use (2026-09-28 Osmo:
 # KPay / WavePay / AYA Pay are now INACTIVE — money stays visible to the owner,
 # but staff can no longer select them).
-_OPERATIONAL = ["Cash", "MMQR - CB"]
+_OPERATIONAL = ["Cash", "MMQR-Wave"]
 # Inactive accounts: balances remain visible + admin can still transfer, but staff
 # cannot pick them in any payment/balance picker.
-_INACTIVE_ACCOUNTS = ["KPay", "WavePay", "AYA Pay"]
+_INACTIVE_ACCOUNTS = ["KPay", "WavePay", "AYA Pay", "MMQR - CB"]
 # Owner-only accounts (never visible/usable to staff).
 _OWNER_ONLY = ["Main (ACM)", "KBZ Bank"]
 ALL_ACCOUNTS = _OPERATIONAL + _INACTIVE_ACCOUNTS + _OWNER_ONLY
@@ -62,6 +62,7 @@ _KEY_BY_NAME = {
     "KPay": "kpay",
     "AYA Pay": "aya_pay",
     "MMQR - CB": "mmqr_cb",
+    "MMQR-Wave": "wave",
     "Main (ACM)": "acm_acc",
     "KBZ Bank": "kbz_bank",
 }

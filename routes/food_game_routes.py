@@ -115,7 +115,7 @@ async def api_fetch_food_costs(auth=Depends(verify_api_key)):
 async def api_fetch_games(auth=Depends(verify_api_key)):
     """Fetch game list from MySQL games_library."""
     try:
-        rows = _mysql_query("SELECT game_title, genre, solo_multi, final_status, disc_count FROM games_library ORDER BY game_title")
+        rows = _mysql_query("SELECT game_title, genre, solo_multi, final_status, disc_count, availability FROM games_library ORDER BY game_title")
         return ok({"games": rows})
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -125,7 +125,7 @@ async def api_fetch_games(auth=Depends(verify_api_key)):
 async def api_fetch_game_library(auth=Depends(verify_api_key)):
     """Fetch full game library from MySQL."""
     try:
-        rows = _mysql_query("SELECT game_title, genre, solo_multi, final_status, disc_count FROM games_library ORDER BY game_title")
+        rows = _mysql_query("SELECT game_title, genre, solo_multi, final_status, disc_count, availability FROM games_library ORDER BY game_title")
         return ok({"games": rows})
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -156,6 +156,28 @@ async def api_get_games_on_console(console_id: str, auth=Depends(verify_api_key)
             "SELECT game_title, genre, status, install_type, slot_position, created_at, created_at AS `date` FROM console_games WHERE console_id=%s ORDER BY slot_position",
             (console_id,))
         return ok({"console_id": console_id, "games": rows})
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ═══════════════════════════════════════
+#  games_for_console  (availability-aware)
+# ═══════════════════════════════════════
+@router.get("/games_for_console/{console_id}", response_model=GenericResponse, tags=["Games"],
+            summary="Games playable on a console (all + limited installed there) [MySQL]")
+async def api_games_for_console(console_id: str, auth=Depends(verify_api_key)):
+    """2026-11-24 (Osmo): 'all' games are playable anywhere; 'limited' games only on
+    the consoles they are installed on (console_games)."""
+    try:
+        rows = _mysql_query(
+            "SELECT game_title, genre, solo_multi, final_status, disc_count, availability "
+            "FROM games_library g "
+            "WHERE g.availability = 'all' "
+            "   OR (g.availability = 'limited' AND EXISTS ("
+            "        SELECT 1 FROM console_games cg WHERE cg.game_title = g.game_title "
+            "        AND REPLACE(cg.console_id,' ','') = REPLACE(%s,' ',''))) "
+            "ORDER BY g.game_title", (console_id,))
+        return ok({"console_id": console_id, "games": rows, "count": len(rows)})
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -308,13 +330,19 @@ async def api_add_game(req: dict, auth=Depends(verify_api_key)):
         solo_multi = req.get("solo_multi", "").strip()
         genre = req.get("genre", "").strip()
         copies = int(req.get("copies", 1))
+        # 2026-11-24 (Osmo): 'all' = playable on every console, 'limited' = only the
+        # consoles it is installed on.
+        availability = (req.get("availability") or "all").strip().lower()
+        if availability not in ("all", "limited"):
+            availability = "all"
         if not title:
             return error_response(message="title required")
         _mysql_exec(
-            "INSERT INTO games_library (game_title, genre, solo_multi, disc_count, final_status) "
-            "VALUES (%s, %s, %s, %s, 'Not Installed') "
-            "ON DUPLICATE KEY UPDATE genre=VALUES(genre), solo_multi=VALUES(solo_multi), disc_count=VALUES(disc_count)",
-            (title, genre, solo_multi, copies))
+            "INSERT INTO games_library (game_title, genre, solo_multi, disc_count, final_status, availability) "
+            "VALUES (%s, %s, %s, %s, 'Not Installed', %s) "
+            "ON DUPLICATE KEY UPDATE genre=VALUES(genre), solo_multi=VALUES(solo_multi), "
+            "disc_count=VALUES(disc_count), availability=VALUES(availability)",
+            (title, genre, solo_multi, copies, availability))
         return ok({"title": title, "genre": genre, "solo_multi": solo_multi, "copies": copies, "saved": True})
     except Exception as e:
         return error_response(message=str(e))
@@ -335,6 +363,25 @@ async def api_edit_game(req: dict, auth=Depends(verify_api_key)):
             _mysql_exec("UPDATE games_library SET genre=%s WHERE game_title=%s", (value, title))
         elif tag == "disc_count":
             _mysql_exec("UPDATE games_library SET disc_count=%s WHERE game_title=%s", (int(value), title))
+        elif tag in ("title", "game_title", "name"):
+            # RENAME_GAME (2026-11-24 Osmo): game_title is the PK, so copy the row
+            # to the new name and re-point console_games.
+            _new = value.strip()
+            if not _new:
+                return error_response(message="new title required")
+            if _new == title:
+                return ok({"title": title, "renamed": False})
+            _dup = _mysql_query("SELECT 1 FROM games_library WHERE game_title=%s LIMIT 1", (_new,))
+            if _dup:
+                return error_response(message=f"'{_new}' already exists in the library")
+            _mysql_exec("UPDATE games_library SET game_title=%s WHERE game_title=%s", (_new, title))
+            _mysql_exec("UPDATE console_games SET game_title=%s WHERE game_title=%s", (_new, title))
+            return ok({"title": _new, "old_title": title, "renamed": True})
+        elif tag in ("availability", "avail"):
+            _v = value.strip().lower()
+            if _v not in ("all", "limited"):
+                return error_response(message="availability must be 'all' or 'limited'")
+            _mysql_exec("UPDATE games_library SET availability=%s WHERE game_title=%s", (_v, title))
         else:
             return error_response(message="Invalid field: " + field)
         return ok({"title": title, "field": field, "value": value, "updated": True})
@@ -345,6 +392,9 @@ async def api_edit_game(req: dict, auth=Depends(verify_api_key)):
 @router.delete("/delete_game/{title}", tags=["Games"], summary="Delete game from library [MySQL]")
 async def api_delete_game(title: str, auth=Depends(verify_api_key)):
     try:
+        # DELETE_GAME_CASCADE (2026-11-24 Osmo): also drop the install records so
+        # no console keeps pointing at a deleted title.
+        _mysql_exec("DELETE FROM console_games WHERE game_title=%s", (title,))
         _mysql_exec("DELETE FROM games_library WHERE game_title=%s", (title,))
         return ok({"title": title, "deleted": True})
     except Exception as e:

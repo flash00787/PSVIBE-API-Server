@@ -24,12 +24,16 @@ async def dashboard_get_inventory(
     category: str | None = Query(None),
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
+    include_inactive: bool = Query(False),
     user: dict = Depends(get_staff_or_dashboard_user),
 ):
     """List inventory items with optional filters."""
     try:
         where = ["1=1"]
         params = []
+        # 2026-11-24 (Osmo): inactive items must not appear in the stock list / alerts.
+        if not include_inactive:
+            where.append("COALESCE(is_active, 1) = 1")
         if search:
             where.append("item_name LIKE %s")
             like = f"%{search}%"
@@ -203,6 +207,10 @@ async def dashboard_stock_in(req: dict, user: dict = Depends(get_current_user)):
         if not item:
             return {"success": False, "error": "Inventory item not found"}
 
+        # DEFAULT-STOCKIN-ACCOUNT (2026-11-24): a blank payment_method produced
+        # stock_in rows that no balance ever deducted; attribute to the owner account.
+        if not (payment_method or "").strip():
+            payment_method = "Main (ACM)"
         batch_id = "SI-" + uuid.uuid4().hex[:12].upper()
 
         # Insert into stock_in

@@ -779,3 +779,24 @@ html.psv-native body {
   background-color: var(--pv-navy-900, #0b1220);
 }
 html.psv-native .van-overlay--transparent { background: transparent; }
+
+/* Payment chips — dark "native" shell (owner 2026-10-24) */
+html.psv-native .pv-paychip { background: rgba(129,140,248,.16); color: #a5b4fc; border-color: rgba(129,140,248,.3); }
+html.psv-native .pv-paychip--mmqr { background: rgba(45,212,191,.15); color: #5eead4; border-color: rgba(45,212,191,.3); }
+html.psv-native .pv-paychip--cash { background: rgba(74,222,128,.14); color: #86efac; border-color: rgba(74,222,128,.28); }
+html.psv-native .pv-link { color: var(--psv-gold, #e6c26a); }
+html.psv-native .pv-paychip--deposit { background: rgba(230,194,106,.18); color: #f0c869; border-color: rgba(230,194,106,.4); }
+html.psv-native .pv-paychip--refund { background: rgba(248,113,113,.14); color: #fca5a5; border-color: rgba(248,113,113,.32); }
+html.psv-native .pv-paychip--forfeit { background: rgba(251,146,60,.14); color: #fdba74; border-color: rgba(251,146,60,.32); }
+
+
+/* ── Owner 2026-11-06: tablet / desktop width cap ─────────────────────────
+   The Bookings page (and every .pv-page) stretched edge-to-edge on a wide
+   tablet, leaving the empty state floating in a huge blank area. Cap the
+   content column and keep it top-aligned so it reads like the phone layout. */
+@media (min-width: 760px) {
+  .pv-page { max-width: 760px; margin-left: auto; margin-right: auto; }
+  .psv-empty { padding-top: 24px; padding-bottom: 24px; }
+  .psv-bk-chips { justify-content: flex-start; }
+}
+

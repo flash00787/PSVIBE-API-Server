@@ -289,6 +289,21 @@ def compute_totals(req: Dict[str, Any]) -> Dict[str, Any]:
     eff_mins = _to_int(req.get("effective_cost_mins") or req.get("remin_mins"))
     base_rate = _to_float(req.get("base_rate"), 500.0) or 500.0
     multiplier = _to_float(req.get("multiplier"), 1.0) or 1.0
+    # 2026-11-26 (Osmo): safety net — never let a client that forgot the console
+    # multiplier under-bill (C-10 ×1.2 was charged at ×1.0). Only fires when the
+    # supplied game amount is EXACTLY the unscaled minutes × rate, so a client
+    # that already applied the multiplier (web) is untouched. Wallet sales are
+    # excluded because their game_amt is the cash remainder, not full minutes.
+    try:
+        _mins_req = _to_int(req.get("mins"))
+        _is_wallet_sale = bool(req.get("is_member")) and _to_int(req.get("wallet_mins")) > 0
+        if _mins_req > 0 and game_amt > 0 and multiplier != 1.0 and not _is_wallet_sale:
+            _unscaled = _to_int(_mins_req * base_rate / 60)
+            _scaled = _to_int(_mins_req * base_rate * multiplier / 60)
+            if abs(game_amt - _unscaled) <= 2 and _scaled > game_amt:
+                game_amt = _scaled
+    except Exception:
+        pass
     manual_discount = _to_int(req.get("manual_discount"))
     food_items = req.get("food_items") or []
 
@@ -691,6 +706,22 @@ def commit_deposit_redemption(
     try:
         dep = get_verified_deposit(booking_id)
         out["method"] = dep.get("method") or ""
+
+        # 2026-11-21 (Osmo): a deposit may only be redeemed on ITS OWN booking day.
+        # BK#4932 (booking 2026-11-20) was redeemed on 2026-11-15 by another
+        # guest's sale, so the real booking had nothing left to deduct.
+        try:
+            _bk = _mysql_query_one("SELECT booking_date FROM console_bookings WHERE id=%s", (booking_id,))
+            _bd = str((_bk or {}).get("booking_date") or "")[:10]
+            if _bd:
+                _today_mmt = (datetime.now(timezone(timedelta(hours=6, minutes=30)))).date()
+                _bd_d = datetime.strptime(_bd, "%Y-%m-%d").date()
+                if abs((_bd_d - _today_mmt).days) > 1:
+                    out["reason"] = f"booking_date mismatch ({_bd} vs sale {_today_mmt.isoformat()})"
+                    logger.warning("Deposit redeem blocked BK#%s: %s", booking_id, out["reason"])
+                    return out
+        except Exception as _g_e:
+            logger.warning("deposit date guard BK#%s: %s", booking_id, _g_e)
 
         # Already redeemed / forfeited / refunded → nothing to do.
         # 2026-09-26 (owner): also accept a SUBMITTED-but-unverified deposit ('paid')

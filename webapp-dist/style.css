@@ -643,3 +643,194 @@ html.psv-native .psv-cost-cell--accent .psv-cost-cell__val { color: #fcd34d; }
 
 /* Category chip row (owner 2026-09-29, Osmo: "Category အလိုက်ပြပေးပါ"). */
 .psv-catrow { display:flex; align-items:center; gap:6px; flex-wrap:wrap; padding:10px 16px 2px; }
+
+/* ── Payment-method chips + Home payment/tx blocks (owner 2026-10-24) ── */
+.pv-valcol { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
+.pv-paychip {
+  display: inline-block; font-size: 10px; font-weight: 700; letter-spacing: .3px;
+  padding: 2px 8px; border-radius: 999px; line-height: 1.5; white-space: nowrap;
+  background: rgba(99,102,241,.14); color: #4f46e5; border: 1px solid rgba(99,102,241,.25);
+}
+.pv-paychip--mmqr { background: rgba(20,184,166,.15); color: #0f766e; border-color: rgba(20,184,166,.3); }
+.pv-paychip--cash { background: rgba(22,163,74,.14); color: #15803d; border-color: rgba(22,163,74,.28); }
+.pv-payrow { display: flex; flex-wrap: wrap; gap: 8px; padding: 4px 14px 2px; }
+.pv-paypill {
+  display: flex; align-items: center; gap: 8px; padding: 8px 12px;
+  background: var(--pv-card-bg); border: 1px solid var(--pv-card-border); border-radius: 12px;
+}
+.pv-paypill--empty { font-size: 12px; color: var(--pv-muted); }
+.pv-paypill__amt { font-size: 14px; font-weight: 700; }
+.pv-section-title--row { display: flex; align-items: center; justify-content: space-between; }
+.pv-link { font-size: 12px; font-weight: 600; color: var(--brand-indigo); }
+
+/* Payment breakdown chips (owner 2026-10-24 22:12 — amounts per method) */
+.pv-paychips { display: flex; flex-wrap: wrap; gap: 3px; justify-content: flex-end; max-width: 190px; }
+.pv-paychips .pv-paychip { font-size: 9.5px; padding: 1px 6px; }
+
+/* Deposit / refund / forfeit chips (owner 2026-10-24 — these trx were missing) */
+.pv-paychip--deposit { background: rgba(230,194,106,.20); color: #92400e; border-color: rgba(230,194,106,.45); }
+.pv-paychip--refund { background: rgba(220,38,38,.12); color: #b91c1c; border-color: rgba(220,38,38,.30); }
+.pv-paychip--forfeit { background: rgba(234,88,12,.13); color: #c2410c; border-color: rgba(234,88,12,.30); }
+
+/* ── Deposit proof viewer (owner 2026-10-25: "view proof ကြည့်ရ အဆင်မပြုဘူး") ──
+ * The proof is a phone photo of a receipt, so it must be big, contain-fitted and
+ * openable full-screen everywhere (the full-screen viewer used to be native-only
+ * and had no close button). */
+.psv-proof-img {
+  width: 100%;
+  max-height: 62vh;
+  object-fit: contain;
+  background: #0b1220;
+  border-radius: 12px;
+  display: block;
+  margin: 0 auto;
+  cursor: zoom-in;
+}
+.psv-proof-hint {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--pv-muted);
+  text-align: center;
+  margin: 8px 0 2px;
+}
+.psv-proof-full {
+  position: fixed;
+  inset: 0;
+  z-index: 6000;
+  background: rgba(8, 10, 16, 0.96);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+}
+.psv-proof-full__img {
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: 8px;
+  touch-action: pinch-zoom;
+}
+.psv-proof-full__close {
+  position: fixed;
+  top: calc(env(safe-area-inset-top, 0px) + 14px);
+  right: 14px;
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  background: rgba(20, 24, 32, 0.8);
+  color: #fff;
+  font-size: 17px;
+  line-height: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+}
+.psv-proof-full__close:active { transform: scale(0.94); }
+
+/* ══════════════════════════════════════════════════════════════
+ *  TABLET / iPad LAYOUT (owner 2026-10-25: "ui က ipad အတွက် responsive
+ *  မဖြစ်တာနဲ့တူတယ်"). The app was phone-only: single narrow column, 2-up
+ *  stats, 4-up action grid. These breakpoints widen it for iPad / landscape.
+ * ══════════════════════════════════════════════════════════════ */
+@media (min-width: 700px) {
+  .pv-page { max-width: 92vw; margin: 0 auto; }
+
+  /* stats: 4 across on tablet */
+  .pv-stats,
+  .pv-stats--premium { grid-template-columns: repeat(4, 1fr); gap: 14px; }
+
+  /* quick actions: 5–6 across instead of 4 */
+  .pv-actions,
+  .pv-actions--premium { grid-template-columns: repeat(6, 1fr); gap: 12px; }
+  .pv-action,
+  .pv-actions--premium .pv-action { min-height: 92px; }
+  .pv-action__label { font-size: 12.5px; }
+
+  /* menu tiles wider grid */
+  .psv-menu-grid { grid-template-columns: repeat(6, 1fr); }
+
+  /* typography scales up a little */
+  .pv-stat__value { font-size: 28px; }
+  .pv-stats--premium .pv-stat__value { font-size: 30px; }
+  .pv-staff-name { font-size: 24px; }
+  .van-cell { font-size: 15px; }
+  .van-cell__label { font-size: 13px; }
+
+  /* sheets get room + a centred max width */
+  .psv-sheet__body { max-height: 72vh; padding-left: 20px; padding-right: 20px; }
+  .van-popup--bottom .psv-sheet-body,
+  .van-popup--bottom .psv-sheet__body { max-width: 860px; margin: 0 auto; }
+
+  /* login card centred with breathing room */
+  .pv-login { padding-top: 96px; }
+  .pv-login__card { max-width: 480px; margin: 0 auto; }
+  .pv-login__fields .van-cell { min-height: 58px; }
+
+  /* voucher preview + tables get more width */
+  .psv-paper__img { max-width: 620px; margin: 0 auto; }
+  .psv-table { width: 100%; }
+}
+
+@media (min-width: 1000px) {
+  .pv-page { max-width: 84vw; }
+
+  .pv-actions,
+  .pv-actions--premium { grid-template-columns: repeat(8, 1fr); }
+  .psv-menu-grid { grid-template-columns: repeat(8, 1fr); }
+
+  .pv-stats,
+  .pv-stats--premium { gap: 16px; }
+  .pv-stat { padding: 18px; }
+
+  /* two-column content on very wide screens (iPad Pro landscape) */
+  .psv-wide-2col { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; align-items: start; }
+
+  .van-popup--bottom { max-width: 900px; left: 50%; right: auto; margin-left: -450px; }
+}
+
+/* 2026-11-09 (owner): remove the "N booking(s)" footer — it overlapped the last console row. */
+.psv-tl-foot { display: none !important; }
+
+/* ============================================================
+   2026-11-09 (owner) — Timeline fit on iPhone Duo (compact + opened):
+   only C-01..C-08 were visible because the console rows keep a fixed
+   height and the chrome reserve was too big. Derive the row height from
+   the real viewport so all 10 consoles fit, tightened for the folded
+   (compact) screen, and drop the "N booking(s)" footer that overlapped
+   the last row.
+   ============================================================ */
+
+.psv-tl-foot { display: none !important; }
+
+.psv-tl-scroll {
+  --psv-tl-rowh: clamp(22px, calc((100dvh - 300px) / 10), 48px);
+  max-height: calc(100dvh - var(--psv-tabbar-h, 56px) - var(--psv-banner-h, 0px) - 150px - env(safe-area-inset-bottom, 0px));
+  min-height: 160px;
+}
+
+@media (max-width: 699px) {
+  .psv-tl-scroll {
+    --psv-tl-rowh: clamp(18px, calc((100dvh - 300px) / 10), 42px);
+    max-height: none;
+    min-height: 0;
+  }
+  .psv-tl-datenav { padding: 6px 10px 2px; }
+  .psv-tl-arrow { width: 36px; height: 36px; font-size: 17px; }
+  .psv-tl-datelbl { font-size: 12px; min-width: 104px; }
+  .psv-tl-legend { padding: 5px 10px 1px; gap: 7px; font-size: 10px; }
+  .psv-tl-sw { width: 10px; height: 10px; }
+  .psv-tl-hour { padding: 4px 0; font-size: 9px; }
+  .psv-tl-label { font-size: 10.5px; }
+  .psv-tl-wrap { padding: 6px 0 2px; }
+}
+
+@media (min-width: 700px) {
+  .psv-tl-inner { grid-template-columns: 132px minmax(980px, 1fr); }
+  .psv-tl-scroll { max-height: calc(100dvh - var(--psv-tabbar-h, 56px) - var(--psv-banner-h, 0px) - 168px); }
+}
