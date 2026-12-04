@@ -16,6 +16,7 @@ from sale_money import (
 )
 import staff_audit
 import logging, json as _json, os, re
+import mysql.connector as _mc   # reconcile_inventory_quantities() uses this
 from datetime import datetime, timezone, timedelta
 import dish_consumption as _dish_consume
 logger = logging.getLogger(__name__)
@@ -702,8 +703,11 @@ def _resolve_booking_from_console(console_id):
             "WHERE cb.console_id = %s "
             "  AND cb.deposit_amount > 0 "
             "  AND cb.deposit_status IN ('verified','paid') "
-            "  AND cb.booking_date = DATE(NOW() + INTERVAL 390 MINUTE) "
-            "  AND (cs.status = 'active' "
+            # 2026-11-21 (Osmo): rebooking moved the booking to another day and the
+            # old same-day filter silently skipped the deposit at checkout.
+            "  AND cb.booking_date BETWEEN DATE(NOW() + INTERVAL 390 MINUTE) - INTERVAL 1 DAY "
+            "                          AND DATE(NOW() + INTERVAL 390 MINUTE) + INTERVAL 1 DAY "
+            "  AND (cs.status IN ('active','checked_in','done') "
             "       OR (cs.actual_end IS NOT NULL "
             "           AND cs.actual_end >= (NOW() + INTERVAL 390 MINUTE) - INTERVAL 6 HOUR)) "
             "  AND NOT EXISTS (SELECT 1 FROM deposit_redemptions dr WHERE dr.booking_id = cb.id) "
@@ -821,6 +825,22 @@ async def api_sales_record(req: dict, request: Request, auth=Depends(verify_api_
         booking_id = req.get("booking_id", "")
         client_ref = req.get("client_ref") or None
 
+        # 2026-11-26 (Osmo): a FOOD-ONLY sale (no minutes, no game amount) must never
+        # inherit a live session's playing time. Voucher S261126161406 billed 352m /
+        # 40,000 Ks on a 1,700 Ks snack because the request still carried session_id.
+        try:
+            _mins_in = int(float(mins or 0))
+        except (TypeError, ValueError):
+            _mins_in = 0
+        _food_only_sale = (_mins_in <= 0 and float(game_amt or 0) <= 0)
+        if _food_only_sale:
+            if req.get("session_id"):
+                logger.info("food-only sale: dropping session link %s (voucher=%s)",
+                            req.get("session_id"), voucher_no)
+            req = dict(req)
+            req["session_id"] = None
+            booking_id = ""
+
         # ── Idempotency guard (client_ref) ────────────────────────────────
         if client_ref:
             existing = _mysql_query_one(
@@ -867,7 +887,7 @@ async def api_sales_record(req: dict, request: Request, auth=Depends(verify_api_
                 compute_duration_2plus1 as _compute_d2p,
             )
             _promo_row = _load_d2p()
-            if _promo_row:
+            if _promo_row and not _food_only_sale:
                 _sess_row = None
                 _sid_in = req.get("session_id")
                 if _sid_in not in (None, "", "0", 0):
@@ -891,13 +911,21 @@ async def api_sales_record(req: dict, request: Request, auth=Depends(verify_api_
                     # console_sessions.actual_duration_mins holds the ALLOCATED/planned
                     # duration — using it priced a 75-min session as 180 min
                     # (billable 120 = 24,000 Ks instead of 15,000). Fallback only.
-                    _T = int(_sess_row.get("played_mins") or 0)   # actual play (end-start)
-                    if _T <= 0:
-                        _T = int(float(mins or 0) or 0)
+                    # 2026-11-09 (Osmo): the BILLED minutes win. On an ACTIVE
+                    # session played_mins is only elapsed time, so a 181-minute
+                    # checkout was priced as ~40 minutes — the 2+1 tier never
+                    # reached 120 min (free stayed 0) and the recorded net was
+                    # silently re-derived from those 40 minutes.
+                    _req_mins = int(float(mins or 0) or 0)
+                    _T = _req_mins if _req_mins > 0 else int(_sess_row.get("played_mins") or 0)
                     if _T <= 0:
                         _T = int(_sess_row.get("actual_duration_mins") or 0)
                     # Explicit staff adjust (±10) wins over the session-derived value.
-                    if mins_adjust and _T > 0:
+                    # 2026-11-26 (Osmo): the staff app already sends mins = base + adjust,
+                    # so adding the delta again double-counted it (65m voucher priced as
+                    # 72m). Only add the delta when mins is still the RAW base.
+                    _mins_base_req = int(float(req.get("mins_base") or 0) or 0)
+                    if mins_adjust and _T > 0 and (_mins_base_req <= 0 or abs(_T - _mins_base_req) < 1):
                         _T = max(0, _T + mins_adjust)
                     _d2p = _compute_d2p(_sess_row.get("actual_start"), _T, _promo_row)
                     if _d2p:
@@ -1084,15 +1112,28 @@ async def api_sales_record(req: dict, request: Request, auth=Depends(verify_api_
                         if not _client_handled_dep:
                             # Staff App path: server is the source of truth -> deduct from net
                             # (deposit was already recognised as income at verify time).
-                            net_total = max(0.0, float(net_total) - deposit_deducted)
-                            # 🚨 Owner Osmo 2026-10-14 (option B): the client's split still
-                            # holds the PRE-deposit bill → rescale its non-deposit parts
-                            # to the new net so the recorded payment never exceeds it.
-                            payment_method = _normalize_pm_to_net(payment_method, net_total)
+                            # 2026-11-26 (Osmo): NEVER deduct the same deposit twice — the
+                            # staff app's payable already subtracts it, so a second
+                            # subtraction recorded net 4,000 on a 10,000 Ks voucher.
+                            _gross_ref = float(req.get("gross_total") or 0) or (
+                                float(game_amt or 0) + float(food_total or 0))
+                            _already_deducted = (
+                                _gross_ref > 0 and
+                                float(net_total) <= _gross_ref - float(deposit_deducted) + 0.5)
+                            if _already_deducted:
+                                logger.info(
+                                    "deposit already applied by client: voucher=%s net=%s gross=%s dep=%s",
+                                    voucher_no, net_total, _gross_ref, deposit_deducted)
+                            else:
+                                net_total = max(0.0, float(net_total) - deposit_deducted)
+                                # 🚨 Owner Osmo 2026-10-14 (option B): the client's split still
+                                # holds the PRE-deposit bill → rescale its non-deposit parts
+                                # to the new net so the recorded payment never exceeds it.
+                                payment_method = _normalize_pm_to_net(payment_method, net_total)
                             # 2026-09-28: include every live method (mmqr_cb was missing ->
                             # an MMQR-paid deposit was mislabelled KPay, understating MMQR by 6,000).
                             _dep_label = {"kpay": "KPay", "wavepay": "WavePay", "aya_pay": "AYA Pay",
-                                          "cash": "Cash", "mmqr_cb": "MMQR - CB"}.get(
+                                          "cash": "Cash", "mmqr_cb": "MMQR - CB", "mmqr_wave": "MMQR-Wave"}.get(
                                 (_dep.get("method") or "kpay"), None)
                             if _dep_label is None:  # unknown method -> use it verbatim, never KPay
                                 _dep_label = str(_dep.get("method") or "KPay")
@@ -1272,7 +1313,7 @@ async def api_sales_record(req: dict, request: Request, auth=Depends(verify_api_
         # carry the booking's session id so reconciliation can resolve its voucher
         # (Tier1: sales_daily.session_id -> console_sessions.booking_id). resolve_sale_game
         # only resolves the session when no game_name hint is supplied; enforce it here.
-        if not _session_id and booking_id not in (None, "", 0, "0"):
+        if not _session_id and not _food_only_sale and booking_id not in (None, "", 0, "0"):
             try:
                 _bs = _mysql_query_one(
                     "SELECT id FROM console_sessions WHERE booking_id=%s ORDER BY id DESC LIMIT 1",
@@ -1292,7 +1333,7 @@ async def api_sales_record(req: dict, request: Request, auth=Depends(verify_api_
         # Resolve the console's most recent session (still active, or ended within the
         # last 2h in MMT — NOW()+390min because session timestamps are stored in MMT)
         # that has no sales_daily row yet, and use it for the ledger + voucher link.
-        if not _session_id and console_id:
+        if not _session_id and not _food_only_sale and console_id:
             try:
                 _cand = _mysql_query_one(
                     "SELECT cs.id FROM console_sessions cs "
@@ -1378,8 +1419,14 @@ async def api_sales_record(req: dict, request: Request, auth=Depends(verify_api_
                                        member_id=member_id, console_id=console_id,
                                        tendered=_tendered, payable=float(net_total),
                                        payment_method=payment_method, staff=staff)
-                return error_response(message=_msg, code=409,
-                                      detail={"tendered": _tendered, "payable": float(net_total)})
+                # Return a REAL 409. error_response() is a plain dict and was
+                # serialised as HTTP 200, so the iPad showed "voucher saved" while
+                # the sale was (correctly) rejected and never written (2026-12-04 C-04).
+                return JSONResponse(
+                    status_code=409,
+                    content=error_response(message=_msg, code=409,
+                                           detail={"tendered": _tendered,
+                                                   "payable": float(net_total)}))
             if _tendered is not None and not _has_dep and _tendered < float(net_total) - 1:
                 logger.warning(
                     "UNDER-PAYMENT voucher=%s member=%s console=%s tendered=%s net=%s pm=%s staff=%s",
@@ -1487,12 +1534,16 @@ async def api_sales_record(req: dict, request: Request, auth=Depends(verify_api_
         # from the sale's mins (fallback: wall-clock between actual_start/actual_end).
         if _session_id:
             try:
-                _mins_fix = int(float(mins or 0))
+                # 2026-11-26 (Osmo): "min adjust က planned min ကို ပြောင်းသွားတယ်".
+                # actual_duration_mins is the ALLOCATED/planned block, so it must come
+                # from the real wall-clock, never from the voucher's adjusted minutes.
+                # The ±10 adjust belongs to the sale (billable_mins), not to this row.
+                _row = _mysql_query_one(
+                    "SELECT TIMESTAMPDIFF(MINUTE, actual_start, actual_end) AS m "
+                    "FROM console_sessions WHERE id=%s", (_session_id,))
+                _mins_fix = int((_row or {}).get("m") or 0)
                 if _mins_fix <= 0:
-                    _row = _mysql_query_one(
-                        "SELECT TIMESTAMPDIFF(MINUTE, actual_start, actual_end) AS m "
-                        "FROM console_sessions WHERE id=%s", (_session_id,))
-                    _mins_fix = int((_row or {}).get("m") or 0)
+                    _mins_fix = int(float(mins or 0))
                 if _mins_fix > 0:
                     _n = _mysql_exec(
                         "UPDATE console_sessions SET actual_duration_mins=%s "
@@ -1503,6 +1554,18 @@ async def api_sales_record(req: dict, request: Request, auth=Depends(verify_api_
                                     _session_id, _mins_fix, voucher_no)
             except Exception as _se:
                 logger.warning("session duration backfill failed session=%s: %s", _session_id, _se)
+
+        # Keep the session's BILLED minutes in step with the voucher (the ±10 adjust is a
+        # billing correction, not a change to the planned block above).
+        if _session_id:
+            try:
+                _billed_fix = int(float(mins or 0))
+                if _billed_fix > 0:
+                    _mysql_exec(
+                        "UPDATE console_sessions SET billable_mins=%s WHERE id=%s",
+                        (_billed_fix, _session_id))
+            except Exception as _be:
+                logger.warning("session billable_mins sync failed session=%s: %s", _session_id, _be)
 
         # Wallet balance was already deducted BEFORE the insert (wallet detail block above) so
         # the sale note could carry the before -> after balances. Never deduct twice here.
@@ -2009,14 +2072,11 @@ async def api_opex_add(body: dict = Body(...), user: dict = Depends(get_staff_or
     if not cat or amt <= 0:
         return {"success": False, "error": "Category and amount required"}
     _mysql_exec("INSERT INTO opex (category,description,amount,payment_method,recorded_by,expense_date) VALUES (%s,%s,%s,%s,%s,%s)", (cat, desc, amt, pmt, by, dt))
-    # Deduct from account balance if payment method matches an account name
-    try:
-        acc = _mysql_query_one("SELECT id, balance FROM accounts WHERE account_name = %s", (pmt,))
-        if acc:
-            new_bal = float(acc["balance"]) - amt
-            _mysql_exec("UPDATE accounts SET balance = %s WHERE id = %s", (new_bal, acc["id"]))
-    except Exception:
-        pass
+    # LEGACY-COLUMN-FROZEN (2026-11-24): accounts.balance is NO LONGER written here.
+    # Live balances are derived from opex/cash_movements by get_finance_balances();
+    # incrementing the stale column on top of that caused silent drift
+    # (Cash kept 172,100 / MMQR-Wave kept 0.00). Column is only a mirror kept in
+    # sync by scripts/sync_account_balances.py.
     return {"success": True, "data": {"msg": f"{cat}: {amt:,} Ks recorded"}}
 
 
@@ -2073,13 +2133,7 @@ async def api_opex_record_group(body: dict = Body(...), user: dict = Depends(get
         (cat, desc_full, amt, pmt, "VIBE Group", dt))
     # Balance is computed from the opex table itself (get_finance_balances subtracts it),
     # so we must NOT also write a cash_movements eject (that would double-count).
-    try:
-        acc = _mysql_query_one("SELECT id, balance FROM accounts WHERE account_name = %s", (pmt,))
-        if acc:
-            _mysql_exec("UPDATE accounts SET balance = %s WHERE id = %s",
-                        (float(acc["balance"]) - amt, acc["id"]))
-    except Exception:
-        pass
+    # LEGACY-COLUMN-FROZEN (2026-11-24): see /opex/add — balance is computed, not stored.
     return {"success": True, "data": {"ref": ref, "account": pmt, "amount": amt, "category": cat}}
 
 
@@ -2090,13 +2144,7 @@ async def api_opex_delete_group(ref: str = Query(...), user: dict = Depends(get_
     rows = _mysql_query("SELECT id, amount, payment_method FROM opex WHERE description LIKE %s", (f"%[{ref}]%",))
     for r in rows:
         _mysql_exec("DELETE FROM opex WHERE id = %s", (r["id"],))
-        try:
-            acc = _mysql_query_one("SELECT id, balance FROM accounts WHERE account_name = %s", (r.get("payment_method") or "",))
-            if acc:
-                _mysql_exec("UPDATE accounts SET balance = %s WHERE id = %s",
-                            (float(acc["balance"]) + float(r.get("amount") or 0), acc["id"]))
-        except Exception:
-            pass
+        # LEGACY-COLUMN-FROZEN (2026-11-24): no accounts.balance write-back on delete.
     _mysql_exec("DELETE FROM cash_movements WHERE note LIKE %s", (f"%[{ref}]%",))
     return {"success": True, "data": {"ref": ref, "removed": len(rows)}}
 
