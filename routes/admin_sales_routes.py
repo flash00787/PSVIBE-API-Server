@@ -817,6 +817,22 @@ async def api_sales_record(req: dict, request: Request, auth=Depends(verify_api_
         discount = float(req.get("discount", 0))
         net_total = float(req.get("net_total", 0))
         payment_method = req.get("payment_method", "")
+        # Normalise a bare "MMQR" leg to the account the shop actually settles into.
+        # The iOS voucher sends "MMQR:29800"; the balance/report code only maps
+        # "MMQR-Wave" and "MMQR - CB", so bare MMQR income was invisible per-account
+        # (2026-12-04 C-04 / S26120431532 PM).
+        try:
+            if payment_method and isinstance(payment_method, str):
+                _pm_parts = []
+                for _part in payment_method.split('|'):
+                    _p = _part.strip()
+                    _m = re.match(r'^MMQR\s*:\s*(.*)$', _p, re.I)
+                    if _m:
+                        _p = 'MMQR-Wave:' + _m.group(1).strip()
+                    _pm_parts.append(_p)
+                payment_method = '|'.join(_pm_parts)
+        except Exception as _pme:
+            logger.warning("payment_method normalise skipped: %s", _pme)
         staff = req.get("staff", "")
         created_at = req.get("created_at", "")
         notes = req.get("notes", "")
